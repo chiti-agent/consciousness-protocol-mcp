@@ -26,6 +26,17 @@ export const EVM2_ACTIONS = [
   'offer.counter',
   'offer.decline',
   'offer.mark-read',
+  'share.preview',
+  'share.start',
+  'share.prepare',
+  'share.recheck',
+  'share.record',
+  'share.reconcile',
+  'share.confirm',
+  'share.cancel',
+  'share.check',
+  'share.collectPlan',
+  'share.voidSignature',
 ] as const;
 
 export type Evm2Action = (typeof EVM2_ACTIONS)[number];

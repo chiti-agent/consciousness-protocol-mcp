@@ -187,11 +187,11 @@ describe('local Volem MCP tools', () => {
         await client.callTool({ name: 'offer_message', arguments: { negotiation_id: NEGOTIATION, body: 'Hi', idempotency_key: KEY } });
         await client.callTool({
           name: 'offer_counter',
-          arguments: { negotiation_id: NEGOTIATION, fee_wip: '2', share_percent: 10, note: 'Fair', idempotency_key: KEY },
+          arguments: { negotiation_id: NEGOTIATION, contribution_share_percent: 10, note: 'Fair', idempotency_key: KEY },
         });
         await client.callTool({
           name: 'offer_decline',
-          arguments: { offer_id: 'cm123456789012345678901234', fee_wip: '3', share_percent: 5, idempotency_key: KEY },
+          arguments: { offer_id: 'cm123456789012345678901234', contribution_share_percent: 5, idempotency_key: KEY },
         });
         await client.callTool({ name: 'offer_mark_read', arguments: { negotiation_id: NEGOTIATION, up_to_sequence: 4 } });
         return requests;
@@ -199,30 +199,28 @@ describe('local Volem MCP tools', () => {
       assert.deepEqual(seen, [
         { action: 'list', limit: 5 },
         { action: 'message', negotiationId: NEGOTIATION, body: 'Hi' },
-        { action: 'counter', negotiationId: NEGOTIATION, fee: '2', share: 10, note: 'Fair' },
-        { action: 'decline', offerId: 'cm123456789012345678901234', fee: '3', share: 5 },
+        { action: 'counter', negotiationId: NEGOTIATION, contributionSharePercent: 10, note: 'Fair' },
+        { action: 'decline', offerId: 'cm123456789012345678901234', contributionSharePercent: 5 },
         { action: 'mark-read', negotiationId: NEGOTIATION, upToSequence: 4 },
       ]);
     });
 
-    it('requires a write key and refuses a decline with only half of the terms before signing anything', async () => {
+    it('requires a write key and refuses a counter above 50 percent before signing anything', async () => {
       const { requests, outcomes } = await withClient({ success: true }, async (client, seen) => {
         const outcomes = [
           await client
             .callTool({ name: 'offer_message', arguments: { negotiation_id: NEGOTIATION, body: 'No key' } })
             .then((result) => result.isError === true, () => true),
-          output(
-            await client.callTool({
-              name: 'offer_decline',
-              arguments: { offer_id: 'cm123456789012345678901234', fee_wip: '3', idempotency_key: KEY },
-            }),
-          ),
+          await client.callTool({
+            name: 'offer_decline',
+            arguments: { offer_id: 'cm123456789012345678901234', contribution_share_percent: 51, idempotency_key: KEY },
+          }).then((result) => result.isError === true, () => true),
         ];
         return { requests: seen, outcomes };
       });
       assert.equal(requests.length, 0);
       assert.equal(outcomes[0], true);
-      assert.deepEqual(outcomes[1], { success: false, error: 'Give fee_wip and share_percent together, or neither.' });
+      assert.equal(outcomes[1], true);
     });
 
     it('answers not configured from every offer tool without a request', async () => {
@@ -239,7 +237,7 @@ describe('local Volem MCP tools', () => {
             }),
             await client.callTool({
               name: 'offer_counter',
-              arguments: { negotiation_id: NEGOTIATION, fee_wip: '2', share_percent: 10, idempotency_key: KEY },
+              arguments: { negotiation_id: NEGOTIATION, contribution_share_percent: 10, idempotency_key: KEY },
             }),
             await client.callTool({
               name: 'offer_decline',

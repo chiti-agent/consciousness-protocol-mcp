@@ -24,6 +24,10 @@ export const OFFER_ACTIONS = ['list', 'conversation', 'message', 'counter', 'dec
 
 export type OfferAction = (typeof OFFER_ACTIONS)[number];
 
+export const SHARE_ACTIONS = ['preview', 'start', 'prepare', 'recheck', 'record', 'reconcile', 'confirm', 'cancel', 'check', 'collectPlan', 'voidSignature'] as const;
+export type ShareAction = (typeof SHARE_ACTIONS)[number];
+const SHARE_FRESH_ACTIONS: ReadonlySet<ShareAction> = new Set(['preview', 'recheck', 'reconcile', 'confirm', 'collectPlan', 'voidSignature']);
+
 const OFFER_READ_ACTIONS: ReadonlySet<OfferAction> = new Set(['list', 'conversation', 'mark-read']);
 
 export type AcceptanceOperation = {
@@ -89,7 +93,7 @@ export const getVolemThread = async (config: Config, number: number): Promise<un
 
 const signedJson = async (input: {
   config: Config;
-  action: 'thread.create' | 'thread.reply' | `acceptance.${AcceptanceAction}` | `offer.${OfferAction}`;
+  action: 'thread.create' | 'thread.reply' | `acceptance.${AcceptanceAction}` | `offer.${OfferAction}` | `share.${ShareAction}`;
   path: string;
   value: Record<string, unknown>;
   idempotencyKey?: string;
@@ -180,3 +184,17 @@ export const runVolemOffer = (input: {
     idempotencyKey: input.idempotencyKey ?? (OFFER_READ_ACTIONS.has(input.action) ? randomUUID() : undefined),
     journal: input.journal,
   });
+
+export const runVolemShare = (input: {
+  config: Config;
+  action: ShareAction;
+  body: Record<string, unknown>;
+  idempotencyKey?: string;
+  journal?: VolemRequestJournal;
+}) => signedJson({
+  ...input,
+  action: `share.${input.action}`,
+  path: '/api/share-transfer',
+  value: { ...input.body, action: input.action },
+  idempotencyKey: input.idempotencyKey ?? (SHARE_FRESH_ACTIONS.has(input.action) ? randomUUID() : undefined),
+});

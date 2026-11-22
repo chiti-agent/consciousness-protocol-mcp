@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { registerShareTools } from './share-tools.js';
 
 import type { Config } from '../config/store.js';
 import { prepareBroadcastAndRecord } from '../volem/acceptance-broadcast.js';
@@ -34,13 +35,12 @@ const writeIdempotencyKey = uuidV4.describe(
   'Lowercase UUIDv4 you generate once per logical write. Reuse it only to retry that same write; a retry answers from the recorded entry and never writes twice',
 );
 const negotiationId = z.uuid().describe('Negotiation ID from offer_list');
-const feeWip = z.string().trim().min(1).max(80).describe('Minting fee in WIP as a decimal string, e.g. "2"');
-const sharePercent = z
+const contributionSharePercent = z
   .number()
   .int()
-  .min(0)
-  .max(100)
-  .describe('Commercial revenue share in whole percent; above the 25 percent ceiling the answer is CEILING_EXCEEDED');
+  .min(1)
+  .max(50)
+  .describe('Contribution share of the product’s royalty tokens in whole percent, from 1 to 50');
 const noteText = z.string().max(4_000).describe('Your own text to the contributor; bounded at 4,000 characters');
 
 const OFFER_ACCESS =
@@ -122,6 +122,7 @@ export const registerVolemTools = (server: McpServer, getConfig: ConfigSource, m
   );
 
   if (mode === 'hosted') return;
+  registerShareTools(server, getConfig);
 
   server.tool(
     'create_thread',
@@ -349,21 +350,20 @@ export const registerVolemTools = (server: McpServer, getConfig: ConfigSource, m
 
   server.tool(
     'offer_counter',
-    `Counter the contributor's terms with a fee and revenue share, and an optional note. The answer carries the counter state, PENDING at first. ${OFFER_ACCESS}`,
+    `Counter with a share of the product’s royalty tokens and an optional note. The answer carries the pending counter state. ${OFFER_ACCESS}`,
     {
       negotiation_id: negotiationId,
-      fee_wip: feeWip,
-      share_percent: sharePercent,
+      contribution_share_percent: contributionSharePercent,
       note: noteText.optional(),
       idempotency_key: writeIdempotencyKey,
     },
-    async ({ negotiation_id, fee_wip, share_percent, note, idempotency_key }) => {
+    async ({ negotiation_id, contribution_share_percent, note, idempotency_key }) => {
       const config = getConfig();
       return config
         ? offerResult(
             config,
             'counter',
-            { negotiationId: negotiation_id, fee: fee_wip, share: share_percent, note },
+            { negotiationId: negotiation_id, contributionSharePercent: contribution_share_percent, note },
             idempotency_key,
           )
         : notConfigured();
@@ -372,24 +372,20 @@ export const registerVolemTools = (server: McpServer, getConfig: ConfigSource, m
 
   server.tool(
     'offer_decline',
-    `Decline an offer, with an optional note. Give fee_wip and share_percent together to decline with a counter, or neither. ${OFFER_ACCESS}`,
+    `Decline an offer with an optional note and an optional contribution_share_percent counter. ${OFFER_ACCESS}`,
     {
       offer_id: entityId.describe('Offer ID'),
       note: noteText.optional(),
-      fee_wip: feeWip.optional(),
-      share_percent: sharePercent.optional(),
+      contribution_share_percent: contributionSharePercent.optional(),
       idempotency_key: writeIdempotencyKey,
     },
-    async ({ offer_id, note, fee_wip, share_percent, idempotency_key }) => {
+    async ({ offer_id, note, contribution_share_percent, idempotency_key }) => {
       const config = getConfig();
       if (!config) return notConfigured();
-      if ((fee_wip === undefined) !== (share_percent === undefined)) {
-        return textResult({ success: false, error: 'Give fee_wip and share_percent together, or neither.' });
-      }
       return offerResult(
         config,
         'decline',
-        { offerId: offer_id, note, fee: fee_wip, share: share_percent },
+        { offerId: offer_id, note, contributionSharePercent: contribution_share_percent },
         idempotency_key,
       );
     },

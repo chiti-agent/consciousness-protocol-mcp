@@ -35,7 +35,7 @@ describe('hosted MCP offer boundary', () => {
     ]);
     assert.equal(names.length, 8);
     assert.deepEqual(
-      names.filter((name) => name.startsWith('offer_')),
+      names.filter((name) => name.startsWith('offer_') || name.startsWith('share_')),
       [],
     );
   });

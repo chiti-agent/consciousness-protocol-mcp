@@ -45,7 +45,7 @@ describe('EVM2 client bytes', () => {
   });
 
   it('registers the six offer-negotiation actions after the acceptance ones, as Volem does', () => {
-    assert.deepEqual(EVM2_ACTIONS.slice(-6), [
+    assert.deepEqual(EVM2_ACTIONS.slice(15, 21), [
       'offer.list',
       'offer.conversation',
       'offer.message',
@@ -53,7 +53,10 @@ describe('EVM2 client bytes', () => {
       'offer.decline',
       'offer.mark-read',
     ]);
-    assert.equal(EVM2_ACTIONS.length, 21);
+    assert.deepEqual(EVM2_ACTIONS.slice(21), [
+      'share.preview', 'share.start', 'share.prepare', 'share.recheck', 'share.record', 'share.reconcile',
+      'share.confirm', 'share.cancel', 'share.check', 'share.collectPlan', 'share.voidSignature',
+    ]);
   });
 
   it('signs an offer envelope that its own closed schema accepts', async () => {
