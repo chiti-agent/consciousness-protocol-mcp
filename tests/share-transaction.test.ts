@@ -3,14 +3,25 @@ import { test } from 'node:test';
 import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, parseAbi, type Address, type Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { checkPreparedShare, checkShareVoid, readShareConsent, verifyReviewedShareConsent } from '../src/volem/share-transaction.js';
-import { licenseRegistryAddress, royaltyDerivativeRegistryAbi } from '../src/volem/royalty-push.generated.js';
+import {
+  PILicenseTemplateAddress,
+  ROYALTY_POLICY_LAP,
+  licenseRegistryAddress,
+  royaltyDerivativeRegistryAbi,
+  royaltyModuleContractAddress,
+  royaltyPushPolicyAbi,
+  shareRoyaltyModuleAbi,
+  shareVaultAbi,
+} from '../src/volem/royalty-push.generated.js';
 
 const addr = (n: string) => `0x${n.padStart(40, '0')}` as Address;
 const product = addr('10');
 const vault = addr('11');
 const signer = addr('12');
 const token = addr('13');
-const policy = '0xBe54FB168b3c982b7AaE60dB6CF75Bd8447b390E';
+const policy = ROYALTY_POLICY_LAP;
+const descendant = addr('15');
+const descendantVault = addr('16');
 const multicall = '0xcA11bde05977b3631167028862bE2a173976CA11';
 const contributor = privateKeyToAccount(generatePrivateKey());
 const consents = {
@@ -26,7 +37,7 @@ const aggregateAbi = parseAbi(['function aggregate3((address target,bool allowFa
 const transfer = (recipient = contributor.address, amount = 5_000_000n) => ({
   target: vault, value: 0n, data: encodeFunctionData({ abi: vaultAbi, functionName: 'transfer', args: [recipient, amount] }),
 });
-const push = encodeFunctionData({ abi: pushAbi, functionName: 'transferToVault', args: [addr('15'), product, token] });
+const push = encodeFunctionData({ abi: pushAbi, functionName: 'transferToVault', args: [descendant, product, token] });
 const aggregate = (target = policy) => ({
   target: multicall, value: 0n,
   data: encodeFunctionData({ abi: aggregateAbi, functionName: 'aggregate3', args: [[{ target, allowFailure: true, callData: push }]] }),
@@ -36,7 +47,24 @@ const operation = (...calls: { target: Address; value: bigint; data: Hex }[]) =>
   chainId: 1315, status: 'PREPARED', txHash: null, sendDeadline: new Date(Date.now() + 60_000).toISOString(),
   data: encodeFunctionData({ abi: batchAbi, functionName: 'executeBatch', args: [calls, 0] }),
 });
-const fixture = async (optionalPending = false, head = 21n) => {
+const registryReply = (data: Hex, hasPendingEdge: boolean) => {
+  const abi = royaltyDerivativeRegistryAbi;
+  const { functionName, args } = decodeFunctionData({ abi, data });
+  switch (functionName) {
+    case 'getDerivativeIpCount':
+      return encodeFunctionResult({ abi, functionName, result: hasPendingEdge && args[0] === product ? 1n : 0n });
+    case 'getDerivativeIp':
+      return encodeFunctionResult({ abi, functionName, result: descendant });
+    case 'getParentIpCount':
+      return encodeFunctionResult({ abi, functionName, result: 1n });
+    case 'getParentIp':
+      return encodeFunctionResult({ abi, functionName, result: product });
+    case 'getParentLicenseTerms':
+      return encodeFunctionResult({ abi, functionName, result: [PILicenseTemplateAddress, 1n] });
+  }
+};
+
+const fixture = async (optionalPending = false, head = 21n, hasPendingEdge = false) => {
   const signature = await contributor.signTypedData(readShareConsent(consents).typedData);
   const reviewed = await verifyReviewedShareConsent(consents, signature, product);
   const pinned: string[] = [];
@@ -56,9 +84,28 @@ const fixture = async (optionalPending = false, head = 21n) => {
     call: async ({ data, blockNumber }: { data: Hex; blockNumber: bigint }) => {
       const { args: [calls] } = decodeFunctionData({ abi: aggregateAbi, data });
       atHead(calls[0].target === licenseRegistryAddress ? 'registry' : 'optional probe', blockNumber);
-      const result = calls.map(({ target }) => target === licenseRegistryAddress
-        ? { success: true, returnData: encodeFunctionResult({ abi: royaltyDerivativeRegistryAbi, functionName: 'getDerivativeIpCount', result: 0n }) }
-        : { success: optionalPending, returnData: optionalPending ? '0x' as const : '0xa05b90b8' as const });
+      const result = calls.map(({ target, callData }) => {
+        if (target === licenseRegistryAddress)
+          return { success: true, returnData: registryReply(callData, hasPendingEdge) };
+        if (target === royaltyModuleContractAddress) {
+          const abi = shareRoyaltyModuleAbi;
+          const { functionName } = decodeFunctionData({ abi, data: callData });
+          const returnData = functionName === 'ipRoyaltyVaults'
+            ? encodeFunctionResult({ abi, functionName, result: descendantVault })
+            : encodeFunctionResult({ abi, functionName, result: [policy] });
+          return { success: true, returnData };
+        }
+        if (target === descendantVault)
+          return { success: true, returnData: encodeFunctionResult({ abi: shareVaultAbi, functionName: 'tokens', result: [token] }) };
+        assert.equal(target, policy);
+        const abi = royaltyPushPolicyAbi;
+        const { functionName } = decodeFunctionData({ abi, data: callData });
+        if (functionName === 'getPolicyRoyalty')
+          return { success: true, returnData: encodeFunctionResult({ abi, functionName, result: 1_000_000 }) };
+        return hasPendingEdge || optionalPending
+          ? { success: true, returnData: encodeFunctionResult({ abi, functionName, result: 1n }) }
+          : { success: false, returnData: '0xa05b90b8' as const };
+      });
       return { data: encodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', result }) };
     },
     getBlock: async ({ blockNumber }: { blockNumber: bigint }) => {
@@ -90,6 +137,16 @@ test('still verifies all state at the wallet head after a slower server recheck'
     'optional probe', 'owner', 'owner', 'registry', 'totalSupply',
   ]);
   await assert.rejects(checkPreparedShare({ ...input, checkedBlock: '19' }), /reviewed contribution/);
+});
+
+test('requires a real pending royalty in the strict batch before authorizing the share', async () => {
+  const input = await fixture(false, 26n, true);
+  const reviewedBatch = operation({ target: policy, value: 0n, data: push }, transfer());
+  assert.equal((await checkPreparedShare({ ...input, operation: reviewedBatch })).data, reviewedBatch.data);
+  await assert.rejects(
+    checkPreparedShare({ ...input, operation: operation(transfer()) }),
+    /does not match the pending royalty payments/,
+  );
 });
 
 test('rejects another valid consent, a different recipient, amount, vault or policy', async () => {
