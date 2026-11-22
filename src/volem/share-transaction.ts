@@ -118,9 +118,6 @@ export const checkPreparedShare = async (input: {
     return refused('The prepared transaction differs from the reviewed contribution and product.');
   }
   const blockNumber = await rpc.getBlockNumber({ cacheTime: 0 });
-  if (serverBlock > blockNumber || blockNumber - serverBlock > BigInt(2)) {
-    return refused('The share was checked at a stale block. Review the transaction again.');
-  }
   const { args: [calls, kind] } = decodeFunctionData({ abi: shareBatch, data: operation.data });
   if (kind !== 0 || calls.length < 1 || calls.length > 42 || calls.some(({ value }) => value !== BigInt(0)) ||
       !dataMatches(operation.data, encodeFunctionData({ abi: shareBatch, functionName: 'executeBatch', args: [calls, kind] }))) {

@@ -115,8 +115,15 @@ export const broadcastShareVoid = async (config: Config, attemptId: string, revi
   const response = await runVolemShare({ config, action: 'voidSignature', body: { attemptId } });
   if (!response.result.success) return response.result;
   const call = checkShareVoid(response.result.transaction, account.address, reviewedNonce);
-  const latest = await rpc.getTransactionCount({ address: account.address, blockTag: 'latest' });
-  if (!Number.isSafeInteger(latest) || BigInt(latest) > call.nonce) throw new Error('The reviewed wallet nonce is already consumed.');
+  const [latest, pending] = await Promise.all([
+    rpc.getTransactionCount({ address: account.address, blockTag: 'latest' }),
+    rpc.getTransactionCount({ address: account.address, blockTag: 'pending' }),
+  ]);
+  if (!Number.isSafeInteger(latest) || !Number.isSafeInteger(pending) || latest < 0 || pending < latest) {
+    throw new Error('The wallet nonce could not be verified.');
+  }
+  if (BigInt(latest) > call.nonce) throw new Error('The reviewed wallet nonce is already consumed.');
+  if (call.nonce > BigInt(pending)) throw new Error('The reviewed wallet nonce is ahead of the wallet’s pending nonce.');
   const txHash = await wallet.sendTransaction({ account, chain: storyAeneid, to: call.to, data: call.data,
     value: call.value, nonce: Number(call.nonce) });
   return { success: true, txHash };

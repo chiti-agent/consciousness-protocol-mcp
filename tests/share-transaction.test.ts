@@ -36,29 +36,41 @@ const operation = (...calls: { target: Address; value: bigint; data: Hex }[]) =>
   chainId: 1315, status: 'PREPARED', txHash: null, sendDeadline: new Date(Date.now() + 60_000).toISOString(),
   data: encodeFunctionData({ abi: batchAbi, functionName: 'executeBatch', args: [calls, 0] }),
 });
-const fixture = async (optionalPending = false) => {
+const fixture = async (optionalPending = false, head = 21n) => {
   const signature = await contributor.signTypedData(readShareConsent(consents).typedData);
   const reviewed = await verifyReviewedShareConsent(consents, signature, product);
+  const pinned: string[] = [];
+  const atHead = (name: string, actual: bigint) => {
+    assert.equal(actual, head, name);
+    pinned.push(name);
+  };
   const rpc = {
-    readContract: async ({ address, functionName }: { address: Address; functionName: string }) => ({
+    readContract: async ({ address, functionName, blockNumber }: { address: Address; functionName: string; blockNumber: bigint }) => {
+      atHead(functionName, blockNumber);
+      return ({
       ipRoyaltyVaults: vault, owner: address === consents.contribution ? contributor.address : signer,
       totalSupply: 100_000_000n, balanceOf: 55_000_000n,
-    })[functionName],
-    getCode: async () => undefined,
-    call: async ({ data }: { data: Hex }) => {
+      })[functionName];
+    },
+    getCode: async ({ blockNumber }: { blockNumber: bigint }) => { atHead('getCode', blockNumber); return undefined; },
+    call: async ({ data, blockNumber }: { data: Hex; blockNumber: bigint }) => {
       const { args: [calls] } = decodeFunctionData({ abi: aggregateAbi, data });
+      atHead(calls[0].target === licenseRegistryAddress ? 'registry' : 'optional probe', blockNumber);
       const result = calls.map(({ target }) => target === licenseRegistryAddress
         ? { success: true, returnData: encodeFunctionResult({ abi: royaltyDerivativeRegistryAbi, functionName: 'getDerivativeIpCount', result: 0n }) }
         : { success: optionalPending, returnData: optionalPending ? '0x' as const : '0xa05b90b8' as const });
       return { data: encodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', result }) };
     },
-    getBlock: async () => ({ gasLimit: 30_000_000n }),
-    getBlockNumber: async () => 21n,
-    estimateGas: async () => 60_000n,
+    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => {
+      atHead('getBlock', blockNumber);
+      return { gasLimit: 30_000_000n };
+    },
+    getBlockNumber: async () => head,
+    estimateGas: async ({ blockNumber }: { blockNumber: bigint }) => { atHead('estimateGas', blockNumber); return 60_000n; },
     getTransactionCount: async () => 19,
   } as unknown as Parameters<typeof checkPreparedShare>[0]['rpc'];
   return { checkedConsent: consents, checkedBlock: '21', simulatedGas: '65000', product, signer,
-    attemptId: 'attempt', reviewed, rpc, operation: operation(aggregate(), transfer()) };
+    attemptId: 'attempt', reviewed, rpc, operation: operation(aggregate(), transfer()), pinned };
 };
 
 test('authorizes only the signed share with the exact prepared gas, sender, and nonce', async () => {
@@ -70,12 +82,14 @@ test('authorizes only the signed share with the exact prepared gas, sender, and 
   await assert.rejects(checkPreparedShare({ ...input, operation: { ...input.operation, value: '1' } }), /reviewed contribution/);
 });
 
-test('refuses a server-selected block outside the local chain head window', async () => {
-  const input = await fixture();
-  const rpc = { ...input.rpc, getBlockNumber: async () => 30n };
-  for (const checkedBlock of ['20', '31']) {
-    await assert.rejects(checkPreparedShare({ ...input, rpc, checkedBlock }), /stale block/);
-  }
+test('still verifies all state at the wallet head after a slower server recheck', async () => {
+  const input = await fixture(false, 26n);
+  assert.equal((await checkPreparedShare(input)).gas, 70_000n);
+  assert.deepEqual(input.pinned.sort(), [
+    'balanceOf', 'estimateGas', 'getBlock', 'getCode', 'ipRoyaltyVaults',
+    'optional probe', 'owner', 'owner', 'registry', 'totalSupply',
+  ]);
+  await assert.rejects(checkPreparedShare({ ...input, checkedBlock: '19' }), /reviewed contribution/);
 });
 
 test('rejects another valid consent, a different recipient, amount, vault or policy', async () => {
