@@ -1,17 +1,22 @@
-import { type Address, type Hex, decodeFunctionData, decodeFunctionResult, encodeFunctionData, getAddress, hashTypedData, parseAbi, toFunctionSelector, verifyTypedData, zeroAddress } from 'viem';
+import { type Address, type Hex, decodeFunctionData, encodeFunctionData, getAddress, hashTypedData, parseAbi, verifyTypedData, zeroAddress } from 'viem';
 import { storyAeneid } from 'viem/chains';
 import { z } from 'zod';
 
-const royaltyModule = '0xD2f60c40fEbccf6311f8B47c4f2Ec6b040400086';
-const multicall = '0xcA11bde05977b3631167028862bE2a173976CA11';
-const lap = getAddress('0xBe54FB168b3c982b7AaE60dB6CF75Bd8447b390E');
-const lrp = getAddress('0x9156e603C949481883B1d3355c6f1132D191fC41');
-const zeroRoyalty = new Map<Address, Hex>([
-  [lap, toFunctionSelector('RoyaltyPolicyLAP__ZeroClaimableRoyalty()')],
-  [lrp, toFunctionSelector('RoyaltyPolicyLRP__ZeroClaimableRoyalty()')],
-]);
-const vaultZero = toFunctionSelector('IpRoyaltyVault__ZeroAmount()');
-const scale = BigInt(100_000_000);
+import {
+  MULTICALL3_ADDRESS as multicall,
+  SHARE_UNITS_PER_PERCENT,
+  differentRoyaltyEdges,
+  isShareRoyaltyPolicy,
+  probePendingRoyaltyEdges,
+  readRoyaltyPushInventory,
+  royaltyAggregateAbi as collectionAbi,
+  royaltyModuleContractAddress as royaltyModule,
+  royaltyPushPolicyAbi as pushAbi,
+  shareRoyaltyModuleAbi as royaltyModuleAbi,
+  shareVaultAbi as vaultAbi,
+} from './royalty-push.generated.js';
+
+const scale = BigInt(100 * SHARE_UNITS_PER_PERCENT);
 
 const grant = "Once the stated share of the product's royalty tokens reaches my wallet, I grant the owner of the product, and every later owner of it, a perpetual and irrevocable right to use my contribution in the product and to license the product with it to others.";
 const types = {
@@ -28,18 +33,12 @@ const bytes32 = bytes.refine((value) => value.length === 66);
 const unsigned = z.string().regex(/^\d{1,78}$/).transform(BigInt);
 const consentSchema = z.object({
   product: address, contribution: address, contributor: address, contributionMetadataHash: bytes32,
-  shareUnits: z.number().int().min(1_000_000).max(50_000_000).refine((units) => units % 1_000_000 === 0),
+  shareUnits: z.number().int().min(SHARE_UNITS_PER_PERCENT).max(50 * SHARE_UNITS_PER_PERCENT)
+    .refine((units) => units % SHARE_UNITS_PER_PERCENT === 0),
   acceptBy: unsigned.refine((value) => value < (BigInt(1) << BigInt(64))), nonce: bytes32, grant: z.literal(grant),
 }).strict();
 
 const shareBatch = parseAbi(['function executeBatch((address target,uint256 value,bytes data)[] calls,uint8 operation) payable returns (bytes[])']);
-const pushAbi = parseAbi(['function transferToVault(address ipId,address ancestorIpId,address token) returns (uint256)']);
-const collectionAbi = parseAbi(['function aggregate3((address target,bool allowFailure,bytes callData)[] calls) payable returns ((bool success,bytes returnData)[])']);
-const vaultAbi = parseAbi([
-  'function transfer(address to,uint256 amount) returns (bool)', 'function totalSupply() view returns (uint256)',
-  'function balanceOf(address holder) view returns (uint256)',
-]);
-const royaltyModuleAbi = parseAbi(['function ipRoyaltyVaults(address ipId) view returns (address)']);
 const ownerAbi = parseAbi(['function owner() view returns (address)']);
 
 const sameAddress = (a: Address, b: Address) => getAddress(a) === getAddress(b);
@@ -75,8 +74,9 @@ export type SharePreparedTransaction = z.infer<typeof preparedShape>;
 
 const readPush = (product: Address, target: Address, data: Hex) => {
   const policy = getAddress(target);
-  if (!zeroRoyalty.has(policy)) return refused('The contribution transaction calls an unknown royalty policy.');
-  const { args } = decodeFunctionData({ abi: pushAbi, data });
+  if (!isShareRoyaltyPolicy(policy)) return refused('The contribution transaction calls an unknown royalty policy.');
+  const { functionName, args } = decodeFunctionData({ abi: pushAbi, data });
+  if (functionName !== 'transferToVault') return refused('The contribution transaction does not push royalty to a vault.');
   const [descendant, ancestor, token] = args;
   if (!sameAddress(ancestor, product) || sameAddress(descendant, product) || descendant === zeroAddress || token === zeroAddress ||
       !dataMatches(data, encodeFunctionData({ abi: pushAbi, functionName: 'transferToVault', args }))) {
@@ -101,7 +101,7 @@ const assertDistinct = (pushes: readonly ReturnType<typeof readPush>[]) => {
   if (new Set(keys).size !== keys.length) refused('The contribution transaction repeats a royalty push.');
 };
 
-type Rpc = Pick<ReturnType<typeof import('viem').createPublicClient>, 'readContract' | 'call' | 'getBlock' | 'estimateGas' | 'getTransactionCount'>;
+type Rpc = Pick<ReturnType<typeof import('viem').createPublicClient>, 'readContract' | 'call' | 'getBlock' | 'getBlockNumber' | 'estimateGas' | 'getTransactionCount' | 'getCode'>;
 
 export const checkPreparedShare = async (input: {
   operation: unknown; checkedBlock: unknown; simulatedGas: unknown; checkedConsent: unknown;
@@ -109,24 +109,33 @@ export const checkPreparedShare = async (input: {
 }): Promise<SharePreparedTransaction> => {
   const { rpc, product, signer } = input;
   const operation = preparedShape.parse(input.operation);
-  const blockNumber = unsigned.parse(input.checkedBlock);
+  const serverBlock = unsigned.parse(input.checkedBlock);
   const { message: consent } = input.reviewed.typedData;
   if (readShareConsent(input.checkedConsent).digest !== input.reviewed.digest ||
       !sameAddress(operation.to, product) || !sameAddress(operation.from, signer) ||
-      operation.value !== BigInt(0) || operation.attemptId !== input.attemptId || blockNumber < operation.anchorBlock ||
+      operation.value !== BigInt(0) || operation.attemptId !== input.attemptId || serverBlock < operation.anchorBlock ||
       !Number.isFinite(Date.parse(operation.sendDeadline)) || Date.parse(operation.sendDeadline) <= Date.now()) {
     return refused('The prepared transaction differs from the reviewed contribution and product.');
+  }
+  const blockNumber = await rpc.getBlockNumber({ cacheTime: 0 });
+  if (serverBlock > blockNumber || blockNumber - serverBlock > BigInt(2)) {
+    return refused('The share was checked at a stale block. Review the transaction again.');
   }
   const { args: [calls, kind] } = decodeFunctionData({ abi: shareBatch, data: operation.data });
   if (kind !== 0 || calls.length < 1 || calls.length > 42 || calls.some(({ value }) => value !== BigInt(0)) ||
       !dataMatches(operation.data, encodeFunctionData({ abi: shareBatch, functionName: 'executeBatch', args: [calls, kind] }))) {
     return refused('The contribution transaction is not a standard zero-value share batch.');
   }
-  const [vault, owner] = await Promise.all([
+  const [vault, owner, contributorOwner, contributorCode] = await Promise.all([
     rpc.readContract({ address: royaltyModule, abi: royaltyModuleAbi, functionName: 'ipRoyaltyVaults', args: [product], blockNumber }),
     rpc.readContract({ address: product, abi: ownerAbi, functionName: 'owner', blockNumber }),
+    rpc.readContract({ address: consent.contribution, abi: ownerAbi, functionName: 'owner', blockNumber }),
+    rpc.getCode({ address: consent.contributor, blockNumber }),
   ]);
   if (vault === zeroAddress || !sameAddress(owner, signer)) return refused('The local wallet no longer owns the product or its vault is unavailable.');
+  if (!sameAddress(contributorOwner, consent.contributor) || (contributorCode && contributorCode !== '0x')) {
+    return refused('The reviewed recipient is not the contribution’s current wallet owner.');
+  }
   const [supply, balance] = await Promise.all([
     rpc.readContract({ address: vault, abi: vaultAbi, functionName: 'totalSupply', blockNumber }),
     rpc.readContract({ address: vault, abi: vaultAbi, functionName: 'balanceOf', args: [product], blockNumber }),
@@ -147,17 +156,18 @@ export const checkPreparedShare = async (input: {
       continue;
     }
     if (index !== calls.length - 2) return refused('The optional royalty group is out of order.');
-    const optional = readCollection(product, call.data);
-    soft.push(...optional.edges);
-    const { data } = await rpc.call({ to: multicall, data: call.data, account: product, blockNumber });
-    if (!data) return refused('The node did not verify the optional royalty pushes.');
-    const outcomes = decodeFunctionResult({ abi: collectionAbi, functionName: 'aggregate3', data });
-    if (outcomes.length !== optional.edges.length || outcomes.some((result, position) =>
-      result.success || (result.returnData.toLowerCase() !== vaultZero && result.returnData.toLowerCase() !== zeroRoyalty.get(optional.edges[position].policy)),
-    )) return refused('An optional push may have a pending payment or an unreadable outcome.');
+    soft.push(...readCollection(product, call.data).edges);
   }
   if (required.length > 40 || (soft.length > 0 && required.length + soft.length > 40)) return refused('The contribution transfer exceeds the approved royalty bounds.');
   assertDistinct([...required, ...soft]);
+  const reader = { client: rpc, product, blockNumber };
+  const inventory = await readRoyaltyPushInventory(reader);
+  if (differentRoyaltyEdges(required, inventory.pending)) {
+    return refused('The batch does not match the pending royalty payments on Story.');
+  }
+  if (soft.length && (await probePendingRoyaltyEdges(reader, soft)).length) {
+    return refused('An optional push may have a pending payment or an unreadable outcome.');
+  }
   const [block, estimatedGas, latest, pending] = await Promise.all([
     rpc.getBlock({ blockNumber }),
     rpc.estimateGas({ account: signer, to: product, data: operation.data, value: BigInt(0), blockNumber, prepare: false }),

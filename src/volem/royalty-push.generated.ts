@@ -1,0 +1,459 @@
+// generated from volem/lib/web3/story-protocol/royalty-push.ts, do not edit
+import {
+  type Address,
+  type Hex,
+  decodeFunctionResult,
+  encodeFunctionData,
+  getAddress,
+  parseAbi,
+  toFunctionSelector,
+  zeroAddress,
+} from 'viem';
+
+// Pinned Story Aeneid contracts. The same discovery code and addresses are used by both wallets.
+export const licenseRegistryAddress = '0x529a750E02d8E2f15649c13D69a465286a780e24' as const;
+export const PILicenseTemplateAddress = '0x2E896b0b2Fdb7457499B56AAaA4AE55BCB4Cd316' as const;
+export const royaltyModuleContractAddress = '0xD2f60c40fEbccf6311f8B47c4f2Ec6b040400086' as const;
+export const ROYALTY_POLICY_LAP = '0xBe54FB168b3c982b7AaE60dB6CF75Bd8447b390E' as const;
+export const ROYALTY_POLICY_LRP = '0x9156e603C949481883B1d3355c6f1132D191fC41' as const;
+export const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11' as const;
+export const SHARE_UNITS_PER_PERCENT = 1_000_000;
+export const MAX_PENDING_ROYALTY_PUSHES = 40;
+export const MAX_ELIGIBLE_ROYALTY_PUSHES_WITH_SOFT_CALLS = 40;
+
+export const royaltyAggregateAbi = parseAbi([
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
+]);
+
+export const royaltyPushPolicyAbi = parseAbi([
+  'function getPolicyRoyalty(address ipId, address ancestorIpId) returns (uint32)',
+  'function transferToVault(address ipId, address ancestorIpId, address token) returns (uint256)',
+]);
+
+export const shareVaultAbi = parseAbi([
+  'function transfer(address to, uint256 amount) returns (bool)',
+  'function balanceOf(address account) view returns (uint256)',
+  'function totalSupply() view returns (uint256)',
+  'function decimals() view returns (uint8)',
+  'function tokens() view returns (address[])',
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+]);
+
+export const shareRoyaltyModuleAbi = parseAbi([
+  'function ipRoyaltyVaults(address ipId) view returns (address)',
+  'function accumulatedRoyaltyPolicies(address ipId) view returns (address[])',
+]);
+
+export const royaltyDerivativeRegistryAbi = parseAbi([
+  'function getDerivativeIpCount(address parentIpId) view returns (uint256)',
+  'function getDerivativeIp(address parentIpId, uint256 index) view returns (address)',
+  'function getParentIpCount(address childIpId) view returns (uint256)',
+  'function getParentIp(address childIpId, uint256 index) view returns (address parentIpId)',
+  'function getParentLicenseTerms(address childIpId, address parentIpId) view returns (address licenseTemplate, uint256 licenseTermsId)',
+]);
+
+const policies = new Map<Address, Hex>([
+  [getAddress(ROYALTY_POLICY_LAP), toFunctionSelector('RoyaltyPolicyLAP__ZeroClaimableRoyalty()')],
+  [getAddress(ROYALTY_POLICY_LRP), toFunctionSelector('RoyaltyPolicyLRP__ZeroClaimableRoyalty()')],
+]);
+// Both deployed policies can ask the royalty vault to transfer zero after the edge is drained.
+const vaultZeroAmount = toFunctionSelector('IpRoyaltyVault__ZeroAmount()');
+
+export const isShareRoyaltyPolicy = (policy: Address): boolean => policies.has(getAddress(policy));
+
+export const isZeroClaimableRoyalty = (policy: Address, revertData: Hex): boolean => {
+  const selector = policies.get(getAddress(policy));
+  const data = revertData.toLowerCase();
+  return selector !== undefined && (data === vaultZeroAmount || data === selector);
+};
+
+export type RoyaltyEdge = { descendant: Address; policy: Address; token: Address };
+
+export const royaltyEdgeKey = ({ descendant, policy, token }: RoyaltyEdge): string =>
+  [descendant, policy, token].map((address) => address.toLowerCase()).join(':');
+
+export const encodeRoyaltyPush = (product: Address, edge: RoyaltyEdge) => ({
+  target: edge.policy,
+  data: encodeFunctionData({
+    abi: royaltyPushPolicyAbi,
+    functionName: 'transferToVault',
+    args: [edge.descendant, product, edge.token],
+  }),
+});
+
+export const MAX_ROYALTY_DESCENDANTS = 1_000;
+const CALLS_PER_CHUNK = 32;
+const CHUNKS_IN_FLIGHT = 4;
+const CALLS_PER_WAVE = CALLS_PER_CHUNK * CHUNKS_IN_FLIGHT;
+
+type RoyaltyPushErrorCode =
+  | 'SHARE_CHAIN_UNAVAILABLE'
+  | 'SHARE_UNKNOWN_POLICY'
+  | 'SHARE_TREE_TOO_LARGE'
+  | 'SHARE_TOO_MANY_PENDING';
+
+export class RoyaltyPushError extends Error {
+  constructor(
+    readonly code: RoyaltyPushErrorCode,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = 'RoyaltyPushError';
+  }
+}
+
+const chainUnavailable = (cause?: unknown) =>
+  new RoyaltyPushError('SHARE_CHAIN_UNAVAILABLE', 'The chain could not verify all royalty payments.', {
+    cause,
+  });
+
+const treeTooLarge = () =>
+  new RoyaltyPushError('SHARE_TREE_TOO_LARGE', 'The product has more than 1,000 derivative works.');
+
+const unknownPolicy = () =>
+  new RoyaltyPushError(
+    'SHARE_UNKNOWN_POLICY',
+    'A derivative uses a licence or royalty policy this transfer cannot verify.',
+  );
+
+type PinnedRoyaltyReader = {
+  client: {
+    call(params: { to: Address; account: Address; blockNumber: bigint; data: Hex }): Promise<{ data?: Hex }>;
+  };
+  product: Address;
+  blockNumber: bigint;
+};
+type ChainCall = { target: Address; data: Hex };
+type CallResult = { success: boolean; returnData: Hex };
+
+const callChunk = async (reader: PinnedRoyaltyReader, calls: readonly ChainCall[]): Promise<readonly CallResult[]> => {
+  try {
+    const { data } = await reader.client.call({
+      to: MULTICALL3_ADDRESS,
+      account: reader.product,
+      blockNumber: reader.blockNumber,
+      data: encodeFunctionData({
+        abi: royaltyAggregateAbi,
+        functionName: 'aggregate3',
+        args: [calls.map(({ target, data: callData }) => ({ target, allowFailure: true, callData }))],
+      }),
+    });
+    if (!data) throw chainUnavailable();
+    const results = decodeFunctionResult({ abi: royaltyAggregateAbi, functionName: 'aggregate3', data });
+    if (results.length !== calls.length) throw chainUnavailable();
+    return results;
+  } catch (cause) {
+    throw chainUnavailable(cause);
+  }
+};
+
+const callRoyalty = async (reader: PinnedRoyaltyReader, calls: readonly ChainCall[]): Promise<CallResult[]> => {
+  const results: CallResult[] = [];
+  for (let offset = 0; offset < calls.length; offset += CALLS_PER_WAVE) {
+    const wave = calls.slice(offset, offset + CALLS_PER_WAVE);
+    const chunks: Promise<readonly CallResult[]>[] = [];
+    for (let index = 0; index < wave.length; index += CALLS_PER_CHUNK) {
+      chunks.push(callChunk(reader, wave.slice(index, index + CALLS_PER_CHUNK)));
+    }
+    for (const chunk of await Promise.all(chunks)) results.push(...chunk);
+  }
+  return results;
+};
+
+const strict = (result: CallResult): Hex => {
+  if (!result.success) throw chainUnavailable();
+  return result.returnData;
+};
+
+function* registryIndexWaves(
+  groups: readonly { ipId: Address; count: number }[],
+  functionName: 'getDerivativeIp' | 'getParentIp',
+) {
+  let wave: (ChainCall & { ipId: Address })[] = [];
+  for (const { ipId, count } of groups) {
+    for (let index = 0; index < count; index++) {
+      wave.push({
+        ipId,
+        target: licenseRegistryAddress,
+        data: encodeFunctionData({
+          abi: royaltyDerivativeRegistryAbi,
+          functionName,
+          args: [ipId, BigInt(index)],
+        }),
+      });
+      if (wave.length === CALLS_PER_WAVE) {
+        yield wave;
+        wave = [];
+      }
+    }
+  }
+  if (wave.length > 0) yield wave;
+}
+
+const walkDescendants = async (reader: PinnedRoyaltyReader): Promise<Address[]> => {
+  const product = getAddress(reader.product);
+  const visited = new Set<Address>([product]);
+  let level = [product];
+  while (level.length > 0) {
+    const counts = await callRoyalty(
+      reader,
+      level.map((parent) => ({
+        target: licenseRegistryAddress,
+        data: encodeFunctionData({
+          abi: royaltyDerivativeRegistryAbi,
+          functionName: 'getDerivativeIpCount',
+          args: [parent],
+        }),
+      })),
+    );
+    const groups = counts.map((result, parentIndex) => {
+      const count = decodeFunctionResult({
+        abi: royaltyDerivativeRegistryAbi,
+        functionName: 'getDerivativeIpCount',
+        data: strict(result),
+      });
+      if (count > BigInt(MAX_ROYALTY_DESCENDANTS)) throw treeTooLarge();
+      return { ipId: level[parentIndex], count: Number(count) };
+    });
+    const next: Address[] = [];
+    for (const wave of registryIndexWaves(groups, 'getDerivativeIp')) {
+      for (const result of await callRoyalty(reader, wave)) {
+        const child = getAddress(
+          decodeFunctionResult({
+            abi: royaltyDerivativeRegistryAbi,
+            functionName: 'getDerivativeIp',
+            data: strict(result),
+          }),
+        );
+        if (child === zeroAddress) throw chainUnavailable();
+        if (visited.has(child)) continue;
+        visited.add(child);
+        if (visited.size > MAX_ROYALTY_DESCENDANTS + 1) throw treeTooLarge();
+        next.push(child);
+      }
+    }
+    level = next;
+  }
+  return [...visited].slice(1);
+};
+
+const checkDerivativeTemplates = async (
+  reader: PinnedRoyaltyReader,
+  descendants: readonly Address[],
+): Promise<void> => {
+  const counts = await callRoyalty(
+    reader,
+    descendants.map((child) => ({
+      target: licenseRegistryAddress,
+      data: encodeFunctionData({
+        abi: royaltyDerivativeRegistryAbi,
+        functionName: 'getParentIpCount',
+        args: [child],
+      }),
+    })),
+  );
+  const groups = counts.map((result, childIndex) => {
+    if (!result.success) throw unknownPolicy();
+    const count = decodeFunctionResult({
+      abi: royaltyDerivativeRegistryAbi,
+      functionName: 'getParentIpCount',
+      data: result.returnData,
+    });
+    if (count === BigInt(0) || count > BigInt(MAX_ROYALTY_DESCENDANTS)) throw unknownPolicy();
+    return { ipId: descendants[childIndex], count: Number(count) };
+  });
+  for (const wave of registryIndexWaves(groups, 'getParentIp')) {
+    const parents = await callRoyalty(reader, wave);
+    const templateCalls = parents.map((result, index) => {
+      if (!result.success) throw unknownPolicy();
+      const parent = decodeFunctionResult({
+        abi: royaltyDerivativeRegistryAbi,
+        functionName: 'getParentIp',
+        data: result.returnData,
+      });
+      return {
+        target: licenseRegistryAddress,
+        data: encodeFunctionData({
+          abi: royaltyDerivativeRegistryAbi,
+          functionName: 'getParentLicenseTerms',
+          args: [wave[index].ipId, parent],
+        }),
+      };
+    });
+    for (const result of await callRoyalty(reader, templateCalls)) {
+      if (!result.success) throw unknownPolicy();
+      const [template] = decodeFunctionResult({
+        abi: royaltyDerivativeRegistryAbi,
+        functionName: 'getParentLicenseTerms',
+        data: result.returnData,
+      });
+      if (getAddress(template) !== getAddress(PILicenseTemplateAddress)) throw unknownPolicy();
+    }
+  }
+};
+
+type RoyaltyCurrency = { descendant: Address; token: Address };
+
+const readCandidates = async (reader: PinnedRoyaltyReader, descendants: readonly Address[]) => {
+  const policyResults = await callRoyalty(
+    reader,
+    descendants.map((child) => ({
+      target: royaltyModuleContractAddress,
+      data: encodeFunctionData({
+        abi: shareRoyaltyModuleAbi,
+        functionName: 'accumulatedRoyaltyPolicies',
+        args: [child],
+      }),
+    })),
+  );
+  const policies = policyResults.map((result) => {
+    const list = decodeFunctionResult({
+      abi: shareRoyaltyModuleAbi,
+      functionName: 'accumulatedRoyaltyPolicies',
+      data: strict(result),
+    });
+    if (list.some((policy) => !isShareRoyaltyPolicy(policy))) throw unknownPolicy();
+    return [...new Set(list.map((policy) => getAddress(policy)))];
+  });
+  await checkDerivativeTemplates(reader, descendants);
+
+  const vaults = (
+    await callRoyalty(
+      reader,
+      descendants.map((child) => ({
+        target: royaltyModuleContractAddress,
+        data: encodeFunctionData({
+          abi: shareRoyaltyModuleAbi,
+          functionName: 'ipRoyaltyVaults',
+          args: [child],
+        }),
+      })),
+    )
+  ).flatMap((result, index) => {
+    const address = getAddress(
+      decodeFunctionResult({
+        abi: shareRoyaltyModuleAbi,
+        functionName: 'ipRoyaltyVaults',
+        data: strict(result),
+      }),
+    );
+    return address === zeroAddress ? [] : [{ address, descendant: descendants[index], policies: policies[index] }];
+  });
+  const tokenResults = await callRoyalty(
+    reader,
+    vaults.map(({ address }) => ({
+      target: address,
+      data: encodeFunctionData({ abi: shareVaultAbi, functionName: 'tokens' }),
+    })),
+  );
+  const currencies: RoyaltyCurrency[] = [];
+  const candidates: RoyaltyEdge[] = [];
+  const policyChecks: Array<{ descendant: Address; policy: Address; tokens: readonly Address[] }> = [];
+  tokenResults.forEach((result, index) => {
+    const { descendant, policies: childPolicies } = vaults[index];
+    const addresses = decodeFunctionResult({
+      abi: shareVaultAbi,
+      functionName: 'tokens',
+      data: strict(result),
+    });
+    const tokens = [...new Set(addresses.map((token) => getAddress(token)))];
+    if (tokens.includes(zeroAddress)) throw chainUnavailable();
+    for (const token of tokens) currencies.push({ descendant, token });
+    if (tokens.length > 0) {
+      for (const policy of childPolicies) policyChecks.push({ descendant, policy, tokens });
+    }
+  });
+  const eligibility = await callRoyalty(
+    reader,
+    policyChecks.map(({ descendant, policy }) => ({
+      target: policy,
+      data: encodeFunctionData({
+        abi: royaltyPushPolicyAbi,
+        functionName: 'getPolicyRoyalty',
+        args: [descendant, reader.product],
+      }),
+    })),
+  );
+  eligibility.forEach((result, index) => {
+    const share = decodeFunctionResult({
+      abi: royaltyPushPolicyAbi,
+      functionName: 'getPolicyRoyalty',
+      data: strict(result),
+    });
+    if (share === 0) return;
+    const { descendant, policy, tokens } = policyChecks[index];
+    for (const token of tokens) candidates.push({ descendant, policy, token });
+  });
+  return { currencies, eligible: candidates };
+};
+
+export const probePendingRoyaltyEdges = async (
+  reader: PinnedRoyaltyReader,
+  edges: readonly RoyaltyEdge[],
+): Promise<RoyaltyEdge[]> => {
+  const outcomes = await callRoyalty(
+    reader,
+    edges.map((edge) => encodeRoyaltyPush(reader.product, edge)),
+  );
+  return edges.filter(({ policy }, index) => {
+    const outcome = outcomes[index];
+    if (outcome.success) return true;
+    if (isZeroClaimableRoyalty(policy, outcome.returnData)) return false;
+    throw chainUnavailable();
+  });
+};
+
+export type RoyaltyPushInventory = {
+  blockNumber: bigint;
+  descendants: Address[];
+  currencies: RoyaltyCurrency[];
+  eligible: RoyaltyEdge[];
+  pending: RoyaltyEdge[];
+};
+
+export const readRoyaltyPushInventory = async (reader: PinnedRoyaltyReader): Promise<RoyaltyPushInventory> => {
+  try {
+    const descendants = await walkDescendants(reader);
+    const { currencies, eligible } = await readCandidates(reader, descendants);
+    const pending = await probePendingRoyaltyEdges(reader, eligible);
+    return { blockNumber: reader.blockNumber, descendants, currencies, eligible, pending };
+  } catch (error) {
+    if (error instanceof RoyaltyPushError) throw error;
+    throw chainUnavailable(error);
+  }
+};
+
+const softPushes = (inventory: RoyaltyPushInventory) => {
+  if (inventory.eligible.length > MAX_ELIGIBLE_ROYALTY_PUSHES_WITH_SOFT_CALLS) return [];
+  const pending = new Set(inventory.pending.map(royaltyEdgeKey));
+  return inventory.eligible.filter((edge) => !pending.has(royaltyEdgeKey(edge)));
+};
+
+export const royaltyPushPlan = (inventory: RoyaltyPushInventory) => {
+  if (inventory.pending.length > MAX_PENDING_ROYALTY_PUSHES) {
+    throw new RoyaltyPushError(
+      'SHARE_TOO_MANY_PENDING',
+      'Collect the pending royalties in parts before accepting the contribution.',
+    );
+  }
+  const { pending, ...inventoryAtPrepare } = inventory;
+  return { ...inventoryAtPrepare, strict: pending, soft: softPushes(inventory) };
+};
+
+export type RoyaltyPushPlan = ReturnType<typeof royaltyPushPlan>;
+
+const gains = <T>(before: readonly T[], after: readonly T[], key: (item: T) => string): boolean => {
+  const previous = new Set(before.map(key));
+  return after.some((item) => !previous.has(key(item)));
+};
+
+export const differentRoyaltyEdges = (before: readonly RoyaltyEdge[], after: readonly RoyaltyEdge[]) =>
+  before.length !== after.length || gains(before, after, royaltyEdgeKey);
+
+export const royaltyPushPlanIsStale = (plan: RoyaltyPushPlan, current: RoyaltyPushInventory): boolean =>
+  differentRoyaltyEdges(plan.strict, current.pending) ||
+  differentRoyaltyEdges(plan.soft, softPushes(current)) ||
+  gains(plan.descendants, current.descendants, (address) => address.toLowerCase()) ||
+  gains(plan.currencies, current.currencies, ({ descendant, token }) => `${descendant}:${token}`.toLowerCase()) ||
+  gains(plan.eligible, current.eligible, royaltyEdgeKey);

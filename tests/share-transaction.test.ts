@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { encodeFunctionData, encodeFunctionResult, parseAbi, type Address, type Hex } from 'viem';
+import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, parseAbi, type Address, type Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { checkPreparedShare, checkShareVoid, readShareConsent, verifyReviewedShareConsent } from '../src/volem/share-transaction.js';
+import { licenseRegistryAddress, royaltyDerivativeRegistryAbi } from '../src/volem/royalty-push.generated.js';
 
 const addr = (n: string) => `0x${n.padStart(40, '0')}` as Address;
 const product = addr('10');
@@ -39,14 +40,20 @@ const fixture = async (optionalPending = false) => {
   const signature = await contributor.signTypedData(readShareConsent(consents).typedData);
   const reviewed = await verifyReviewedShareConsent(consents, signature, product);
   const rpc = {
-    readContract: async ({ functionName }: { functionName: string }) => ({
-      ipRoyaltyVaults: vault, owner: signer, totalSupply: 100_000_000n, balanceOf: 55_000_000n,
+    readContract: async ({ address, functionName }: { address: Address; functionName: string }) => ({
+      ipRoyaltyVaults: vault, owner: address === consents.contribution ? contributor.address : signer,
+      totalSupply: 100_000_000n, balanceOf: 55_000_000n,
     })[functionName],
-    call: async () => ({ data: encodeFunctionResult({
-      abi: aggregateAbi, functionName: 'aggregate3',
-      result: [{ success: optionalPending, returnData: optionalPending ? '0x' : '0xa05b90b8' }],
-    }) }),
+    getCode: async () => undefined,
+    call: async ({ data }: { data: Hex }) => {
+      const { args: [calls] } = decodeFunctionData({ abi: aggregateAbi, data });
+      const result = calls.map(({ target }) => target === licenseRegistryAddress
+        ? { success: true, returnData: encodeFunctionResult({ abi: royaltyDerivativeRegistryAbi, functionName: 'getDerivativeIpCount', result: 0n }) }
+        : { success: optionalPending, returnData: optionalPending ? '0x' as const : '0xa05b90b8' as const });
+      return { data: encodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', result }) };
+    },
     getBlock: async () => ({ gasLimit: 30_000_000n }),
+    getBlockNumber: async () => 21n,
     estimateGas: async () => 60_000n,
     getTransactionCount: async () => 19,
   } as unknown as Parameters<typeof checkPreparedShare>[0]['rpc'];
@@ -63,6 +70,14 @@ test('authorizes only the signed share with the exact prepared gas, sender, and 
   await assert.rejects(checkPreparedShare({ ...input, operation: { ...input.operation, value: '1' } }), /reviewed contribution/);
 });
 
+test('refuses a server-selected block outside the local chain head window', async () => {
+  const input = await fixture();
+  const rpc = { ...input.rpc, getBlockNumber: async () => 30n };
+  for (const checkedBlock of ['20', '31']) {
+    await assert.rejects(checkPreparedShare({ ...input, rpc, checkedBlock }), /stale block/);
+  }
+});
+
 test('rejects another valid consent, a different recipient, amount, vault or policy', async () => {
   const input = await fixture();
   const other = { ...consents, nonce: `0x${'03'.repeat(32)}` };
@@ -74,6 +89,16 @@ test('rejects another valid consent, a different recipient, amount, vault or pol
   }
   await assert.rejects(checkPreparedShare({ ...input, operation: operation(aggregate(token), transfer()) }), /unknown royalty policy/);
   await assert.rejects(checkPreparedShare(await fixture(true)), /optional push/);
+});
+
+test('requires the current contribution owner to receive the share at a wallet without code', async () => {
+  const input = await fixture();
+  const rpc = { ...input.rpc, readContract: async (args: Parameters<typeof input.rpc.readContract>[0]) =>
+    args.functionName === 'owner' ? signer : input.rpc.readContract(args) } as typeof input.rpc;
+  await assert.rejects(checkPreparedShare({ ...input, rpc }), /current wallet owner/);
+  await assert.rejects(checkPreparedShare({
+    ...input, rpc: { ...input.rpc, getCode: async () => '0x6000' },
+  }), /current wallet owner/);
 });
 
 test('only voids the reviewed nonce with a zero-value self transaction', () => {
