@@ -10,13 +10,19 @@
 import {
   type Address,
   type Hex,
+  type TransactionReceipt,
   createPublicClient,
   createWalletClient,
+  getAddress,
   http,
+  keccak256,
   parseAbi,
   parseEther,
+  parseEventLogs,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { storyAeneid } from 'viem/chains';
+import { z } from 'zod';
 
 import type { Config } from '../config/store.js';
 import { loadKey } from '../config/store.js';
@@ -25,6 +31,7 @@ import { ROYALTY_MODULE } from '../royalty-policy.js';
 import { postVolemEvent } from '../volem-events.js';
 import { jsonRequestBody, signedVolemRequest } from '../volem/client.js';
 import {
+  encodeAuthorPayout,
   preparePayAndPush,
   prepareVaultClaim,
   rankHolderRoyaltyPushes,
@@ -43,6 +50,10 @@ const VAULT_ABI = parseAbi([
   'function balanceOf(address account) view returns (uint256)',
   'function totalSupply() view returns (uint256)',
   'function tokens() view returns (address[])',
+]);
+const OWNER_ABI = parseAbi(['function owner() view returns (address)']);
+const REVENUE_TOKEN_CLAIMED = parseAbi([
+  'event RevenueTokenClaimed(address claimer, address token, uint256 amount)',
 ]);
 
 const MODULE_ABI = parseAbi(['function ipRoyaltyVaults(address ipId) view returns (address)']);
@@ -82,7 +93,12 @@ const walletOf = (config: Config, account: ReturnType<typeof accountOf>) =>
   createWalletClient({ account, transport: cappedHttp(http, config.story.rpcUrl) });
 
 const readHoldings = async (config: Config, wallet: string): Promise<HoldingsBody> => {
-  const response = await fetch(`${resolveVolemApiUrl(config)}/api/ip/holdings/${wallet}`, {
+  const apiUrl = resolveVolemApiUrl(config);
+  const endpoint = new URL(apiUrl);
+  if (endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(endpoint.hostname)) {
+    throw new Error('The Volem API must be served over HTTPS.');
+  }
+  const response = await fetch(`${apiUrl.replace(/\/$/, '')}/api/ip/holdings/${wallet}`, {
     signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) throw new Error(`The Volem holdings route failed: ${response.status}`);
@@ -121,14 +137,18 @@ const planClaim = async (client: PublicClient, ipId: Address, claimer: Address) 
     { client, blockNumber },
     { claimer, vault, currencies, pushes },
   );
-  return plan ? { plan, vault } : null;
+  return plan ? { plan, vault, share } : null;
 };
 
-const sendAndWait = async (client: PublicClient, wallet: WalletClient, tx: { to: Address; data: Hex; value?: bigint; gas?: bigint; nonce?: number }) => {
+const sendAndWait = async (
+  client: PublicClient,
+  wallet: WalletClient,
+  tx: { to: Address; data: Hex; value?: bigint; gas?: bigint; nonce?: number },
+): Promise<{ hash: Hex; receipt: TransactionReceipt }> => {
   const hash = await wallet.sendTransaction(tx as never);
   const receipt = await client.waitForTransactionReceipt({ hash });
   if (receipt.status !== 'success') throw new Error('The transaction reverted on chain.');
-  return hash;
+  return { hash, receipt };
 };
 
 /** POST an EVM2-signed payout action and return its JSON body. */
@@ -139,9 +159,88 @@ const payoutAction = async (config: Config, body: Record<string, unknown>) => {
     path: '/api/royalty-payout',
     body: jsonRequestBody(body),
   });
+  if (!response.ok) {
+    complete('FAILED');
+    throw new Error(`The Volem payout route failed: ${response.status}`);
+  }
   const parsed = (await response.json()) as Record<string, unknown>;
-  if (response.ok) complete();
+  complete();
   return parsed;
+};
+
+const zAddress = z.custom<Address>((value) => typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value));
+const zBytes = z.custom<Hex>((value) => typeof value === 'string' && /^0x(?:[0-9a-fA-F]{2})*$/.test(value));
+const zUnsigned = z.string().regex(/^\d{1,78}$/).transform(BigInt);
+const payoutShape = z
+  .object({
+    chainId: z.literal(storyAeneid.id),
+    to: zAddress,
+    data: zBytes,
+    value: zUnsigned,
+    nonce: zUnsigned.refine((value) => value <= BigInt(Number.MAX_SAFE_INTEGER)),
+    calldataHash: zBytes.refine((value) => value.length === 66),
+    anchorBlock: zUnsigned,
+    claims: z.array(z.object({ token: zAddress, amount: zUnsigned })).min(1),
+  })
+  .strict();
+
+const sameAddress = (a: Address, b: Address) => getAddress(a) === getAddress(b);
+const dataMatches = (a: Hex, b: Hex) => a.toLowerCase() === b.toLowerCase();
+const refused = (message: string): never => {
+  throw new Error(message);
+};
+
+/** The claims this wallet's own claim transaction credited to the IP account. */
+const claimsFromReceipt = (receipt: TransactionReceipt, vault: Address, claimer: Address) =>
+  parseEventLogs({ abi: REVENUE_TOKEN_CLAIMED, logs: receipt.logs, eventName: 'RevenueTokenClaimed' })
+    .filter((log) => sameAddress(log.address, vault) && sameAddress(log.args.claimer, claimer))
+    .map((log) => ({ token: getAddress(log.args.token), amount: log.args.amount }));
+
+/**
+ * Never sign the server's payout transaction as returned. Rebuild it from the
+ * local claim receipt and refuse anything that differs; require the nonce the
+ * wallet itself sees, with no broadcast in flight.
+ */
+const checkPreparedPayout = async (input: {
+  client: PublicClient;
+  sender: Address;
+  ipAccount: Address;
+  transaction: unknown;
+  claims: Array<{ token: Address; amount: bigint }>;
+}) => {
+  const { client, sender, ipAccount, claims } = input;
+  const prepared = payoutShape.parse(input.transaction);
+  const expected = encodeAuthorPayout({ ipAccount, owner: sender, claims });
+  if (
+    !expected ||
+    !sameAddress(prepared.to, ipAccount) ||
+    prepared.value !== BigInt(0) ||
+    !dataMatches(prepared.data, expected.data) ||
+    !dataMatches(prepared.calldataHash, keccak256(expected.data))
+  ) {
+    return refused('The prepared payout differs from the claim this wallet made.');
+  }
+  const expectedClaims = new Map<Address, bigint>();
+  for (const { token, amount } of claims) expectedClaims.set(token, (expectedClaims.get(token) ?? BigInt(0)) + amount);
+  if (
+    prepared.claims.length !== expectedClaims.size ||
+    prepared.claims.some(({ token, amount }) => expectedClaims.get(getAddress(token)) !== amount)
+  ) {
+    return refused('The prepared payout lists different claimed amounts than the claim receipt.');
+  }
+  const [latest, pending] = await Promise.all([
+    client.getTransactionCount({ address: sender, blockTag: 'latest' }),
+    client.getTransactionCount({ address: sender, blockTag: 'pending' }),
+  ]);
+  if (
+    !Number.isSafeInteger(latest) ||
+    !Number.isSafeInteger(pending) ||
+    latest !== pending ||
+    BigInt(latest) !== prepared.nonce
+  ) {
+    return refused('The prepared payout nonce no longer matches the local wallet.');
+  }
+  return { to: prepared.to, data: prepared.data, nonce: Number(prepared.nonce) };
 };
 
 export const royaltyTool = {
@@ -181,7 +280,7 @@ export const royaltyTool = {
         { payer: account.address, receiver, amount, pushes: rankPaymentRoyaltyPushes(receiver, edges) },
       );
       if (!plan) return { success: false, error: 'The payment could not be prepared.' };
-      const txHash = await sendAndWait(client, wallet, {
+      const { hash: txHash } = await sendAndWait(client, wallet, {
         to: MULTICALL3_ADDRESS,
         data: plan.calldata,
         value: amount,
@@ -210,54 +309,67 @@ export const royaltyTool = {
       const wallet = walletOf(config, account);
       const body = await readHoldings(config, account.address);
 
-      const targets = new Map<string, Set<string>>();
-      const add = (ipId: string, claimer: string) => {
-        if (params.ip_id && ipId.toLowerCase() !== params.ip_id.toLowerCase()) return;
-        const key = ipId.toLowerCase();
-        targets.set(key, (targets.get(key) ?? new Set()).add(claimer));
-      };
-      for (const row of body.holdings) add(row.ipId, row.claimer);
-      for (const row of body.sharesWithoutCurrency) add(row.ipId, row.claimer);
+      // The route only lists candidate works. Whether this wallet holds shares
+      // or owns an IP account is read from the chain below, and the payout is
+      // rebuilt from this wallet's own claim receipt.
+      const candidates = new Map<string, Address>();
+      for (const row of [...body.holdings, ...body.sharesWithoutCurrency]) {
+        let candidate: Address;
+        try {
+          candidate = getAddress(row.ipId);
+        } catch {
+          continue; // A malformed route row is not a work.
+        }
+        if (params.ip_id && candidate.toLowerCase() !== params.ip_id.toLowerCase()) continue;
+        candidates.set(candidate.toLowerCase(), candidate);
+      }
 
       const claimed: Array<{ ipId: string; claimer: string; txHash: string; role: 'holder' | 'author' }> = [];
       const errors: Array<{ ipId: string; error: string }> = [];
 
-      for (const [ipId, claimers] of targets) {
-        const parsed = ipId as Address;
+      for (const parsed of candidates.values()) {
+        const ipId = parsed;
         try {
-          if (claimers.has(account.address.toLowerCase()) || claimers.has(account.address)) {
-            const planned = await planClaim(client, parsed, account.address);
-            if (planned) {
-              const txHash = await sendAndWait(client, wallet, {
-                to: MULTICALL3_ADDRESS,
-                data: planned.plan.calldata,
-                gas: planned.plan.gas,
-              });
-              await postVolemEvent(config, { ip_id: ipId, event_type: 'ROYALTY_CLAIMED', tx_hash: txHash });
-              claimed.push({ ipId, claimer: account.address, txHash, role: 'holder' });
-            }
+          const isOwner = sameAddress(
+            await client.readContract({ address: parsed, abi: OWNER_ABI, functionName: 'owner' }),
+            account.address,
+          );
+
+          const holderPlan = await planClaim(client, parsed, account.address);
+          if (holderPlan && holderPlan.share > BigInt(0)) {
+            const { hash } = await sendAndWait(client, wallet, {
+              to: MULTICALL3_ADDRESS,
+              data: holderPlan.plan.calldata,
+              gas: holderPlan.plan.gas,
+            });
+            await postVolemEvent(config, { ip_id: ipId, event_type: 'ROYALTY_CLAIMED', tx_hash: hash });
+            claimed.push({ ipId, claimer: account.address, txHash: hash, role: 'holder' });
           }
-          if ([...claimers].some((claimer) => claimer.toLowerCase() === ipId)) {
-            const planned = await planClaim(client, parsed, parsed);
-            if (planned) {
-              const claimTxHash = await sendAndWait(client, wallet, {
+
+          if (isOwner) {
+            const authorPlan = await planClaim(client, parsed, parsed);
+            if (authorPlan && authorPlan.share > BigInt(0)) {
+              const { hash: claimTxHash, receipt } = await sendAndWait(client, wallet, {
                 to: MULTICALL3_ADDRESS,
-                data: planned.plan.calldata,
-                gas: planned.plan.gas,
+                data: authorPlan.plan.calldata,
+                gas: authorPlan.plan.gas,
               });
               await postVolemEvent(config, { ip_id: ipId, event_type: 'ROYALTY_CLAIMED', tx_hash: claimTxHash });
               claimed.push({ ipId, claimer: ipId, txHash: claimTxHash, role: 'author' });
-              const prepared = (await payoutAction(config, {
-                action: 'prepare',
-                ipId,
-                claimTxHash,
-              })) as { status?: string; transaction?: { to: Address; data: Hex; nonce: string } };
-              if (prepared.status === 'PREPARED' && prepared.transaction) {
-                const payoutHash = await sendAndWait(client, wallet, {
-                  to: prepared.transaction.to,
-                  data: prepared.transaction.data,
-                  nonce: Number(prepared.transaction.nonce),
+              const claims = claimsFromReceipt(receipt, authorPlan.vault, parsed);
+              if (claims.length > 0) {
+                const prepared = await payoutAction(config, { action: 'prepare', ipId, claimTxHash });
+                if (prepared.status !== 'PREPARED') {
+                  throw new Error(`The payout was not prepared: ${String(prepared.status ?? 'unknown')}`);
+                }
+                const payout = await checkPreparedPayout({
+                  client,
+                  sender: account.address,
+                  ipAccount: parsed,
+                  transaction: prepared.transaction,
+                  claims,
                 });
+                const { hash: payoutHash } = await sendAndWait(client, wallet, payout);
                 await payoutAction(config, { action: 'resolve', ipId, claimTxHash, txHash: payoutHash });
               }
             }
@@ -270,7 +382,7 @@ export const royaltyTool = {
       return {
         success: true,
         claimed,
-        total_works_checked: targets.size,
+        total_works_checked: candidates.size,
         ...(errors.length > 0 && { errors }),
       };
     } catch (err: any) {
