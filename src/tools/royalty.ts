@@ -311,12 +311,13 @@ export const royaltyTool = {
         { payer: account.address, receiver, amount, pushes: rankPaymentRoyaltyPushes(receiver, edges) },
       );
       if (!plan) return { success: false, error: 'The payment could not be prepared.' };
-      const { hash: txHash } = await sendAndWait(client, wallet, {
+      const { hash: txHash, receipt } = await sendAndWait(client, wallet, {
         to: MULTICALL3_ADDRESS,
         data: plan.calldata,
         value: amount,
         gas: plan.gas,
       });
+      if (receipt.status !== 'success') return { success: false, error: 'The payment reverted on chain.', txHash };
       await postVolemEvent(config, {
         ip_id: params.receiver_ip_id,
         event_type: 'ROYALTY_PAID',
@@ -383,11 +384,12 @@ export const royaltyTool = {
 
           const holderPlan = await planClaim(client, parsed, account.address);
           if (holderPlan && holderPlan.active) {
-            const { hash } = await sendAndWait(client, wallet, {
+            const { hash, receipt } = await sendAndWait(client, wallet, {
               to: MULTICALL3_ADDRESS,
               data: holderPlan.plan.calldata,
               gas: holderPlan.plan.gas,
             });
+            if (receipt.status !== 'success') throw new Error('The claim reverted on chain.');
             await postVolemEvent(config, { ip_id: ipId, event_type: 'ROYALTY_CLAIMED', tx_hash: hash });
             claimed.push({ ipId, claimer: account.address, txHash: hash, role: 'holder' });
           }
@@ -400,6 +402,7 @@ export const royaltyTool = {
                 data: authorPlan.plan.calldata,
                 gas: authorPlan.plan.gas,
               });
+              if (receipt.status !== 'success') throw new Error('The claim reverted on chain.');
               await postVolemEvent(config, { ip_id: ipId, event_type: 'ROYALTY_CLAIMED', tx_hash: claimTxHash });
               claimed.push({ ipId, claimer: ipId, txHash: claimTxHash, role: 'author' });
               const claims = claimsFromReceipt(receipt, authorPlan.vault, parsed);
