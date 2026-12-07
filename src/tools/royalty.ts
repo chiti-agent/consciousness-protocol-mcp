@@ -167,8 +167,10 @@ const sendAndWait = async (
   tx: { to: Address; data: Hex; value?: bigint; gas?: bigint; nonce?: number },
 ): Promise<{ hash: Hex; receipt: TransactionReceipt }> => {
   const hash = await wallet.sendTransaction(tx as never);
+  // The hash is returned even for a reverted receipt: the payout route must
+  // learn it, or a reverted attempt would keep the wallet leased. The claim and
+  // payment callers still stop on a revert.
   const receipt = await client.waitForTransactionReceipt({ hash });
-  if (receipt.status !== 'success') throw new Error('The transaction reverted on chain.');
   return { hash, receipt };
 };
 
@@ -262,6 +264,37 @@ const checkPreparedPayout = async (input: {
     return refused('The prepared payout nonce no longer matches the local wallet.');
   }
   return { to: prepared.to, data: prepared.data, nonce: Number(prepared.nonce) };
+};
+
+/** The author's second step: prepare, send at the reserved nonce and resolve even on a revert. */
+export const runAuthorPayout = async (input: {
+  client: PublicClient;
+  wallet: WalletClient;
+  sender: Address;
+  ipAccount: Address;
+  claimTxHash: Hex;
+  claims: Array<{ token: Address; amount: bigint }>;
+  payoutAction: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+}): Promise<{ hash: Hex; reverted: boolean }> => {
+  const prepared = await input.payoutAction({
+    action: 'prepare',
+    ipId: input.ipAccount,
+    claimTxHash: input.claimTxHash,
+  });
+  if (prepared.status !== 'PREPARED') {
+    throw new Error(`The payout was not prepared: ${String(prepared.status ?? 'unknown')}`);
+  }
+  const payout = await checkPreparedPayout({
+    client: input.client,
+    sender: input.sender,
+    ipAccount: input.ipAccount,
+    transaction: prepared.transaction,
+    claims: input.claims,
+  });
+  const { hash, receipt } = await sendAndWait(input.client, input.wallet, payout);
+  // Resolve even a reverted payout: its reservation must close.
+  await input.payoutAction({ action: 'resolve', ipId: input.ipAccount, claimTxHash: input.claimTxHash, txHash: hash });
+  return { hash, reverted: receipt.status !== 'success' };
 };
 
 export const royaltyTool = {
@@ -410,19 +443,16 @@ export const royaltyTool = {
                 notes.push({ ipId, role: 'author', outcome: 'no-credits' });
               }
               if (claims.length > 0) {
-                const prepared = await payoutAction(config, { action: 'prepare', ipId, claimTxHash });
-                if (prepared.status !== 'PREPARED') {
-                  throw new Error(`The payout was not prepared: ${String(prepared.status ?? 'unknown')}`);
-                }
-                const payout = await checkPreparedPayout({
+                const payout = await runAuthorPayout({
                   client,
+                  wallet,
                   sender: account.address,
                   ipAccount: parsed,
-                  transaction: prepared.transaction,
+                  claimTxHash,
                   claims,
+                  payoutAction: (body) => payoutAction(config, body),
                 });
-                const { hash: payoutHash } = await sendAndWait(client, wallet, payout);
-                await payoutAction(config, { action: 'resolve', ipId, claimTxHash, txHash: payoutHash });
+                if (payout.reverted) throw new Error('The payout reverted on chain.');
               }
             }
           }

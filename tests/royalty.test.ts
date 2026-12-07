@@ -1,14 +1,17 @@
 /**
  * Unit tests for the U15 royalty tool helpers — the public route answer is
- * narrowed to one work, and the API base URL comes from the config.
+ * narrowed to one work, the API base URL comes from the config, and an author
+ * payout reports its hash to the route even when the receipt reverted.
  *
- * Offline and deterministic: no network calls, no file system, no viem.
+ * Offline and deterministic: no network calls and no file system.
  */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { keccak256 } from 'viem';
 
-import { filterForWork, resolveVolemApiUrl, type HoldingsBody } from '../src/tools/royalty.js';
+import { filterForWork, resolveVolemApiUrl, runAuthorPayout, type HoldingsBody } from '../src/tools/royalty.js';
+import { encodeAuthorPayout } from '../src/volem/royalty-batch.generated.js';
 import type { Config } from '../src/config/store.js';
 
 function makeConfig(overrides: Partial<Config> = {}): Config {
@@ -78,5 +81,66 @@ describe('resolveVolemApiUrl', () => {
     delete process.env.VOLEM_API_URL;
     assert.equal(resolveVolemApiUrl(makeConfig()), 'http://localhost:3010');
     if (previous !== undefined) process.env.VOLEM_API_URL = previous;
+  });
+});
+
+describe('runAuthorPayout', () => {
+  const WIP = '0x1514000000000000000000000000000000000000';
+  const owner = '0x00000000000000000000000000000000000000a1';
+  const ipAccount = '0x00000000000000000000000000000000000000c3';
+  const claimTxHash = `0x${'11'.repeat(32)}`;
+  const payoutHash = `0x${'ab'.repeat(32)}`;
+  const claims = [{ token: WIP, amount: BigInt(12) }];
+
+  const preparedTransaction = () => {
+    const expected = encodeAuthorPayout({ ipAccount, owner, claims });
+    assert(expected);
+    return {
+      chainId: 1315,
+      to: ipAccount,
+      data: expected.data,
+      value: '0',
+      nonce: '3',
+      calldataHash: keccak256(expected.data),
+      anchorBlock: '100',
+      claims: [{ token: WIP, amount: '12' }],
+    };
+  };
+  const fakeClient = (status: 'success' | 'reverted') =>
+    ({ getTransactionCount: async () => 3, waitForTransactionReceipt: async () => ({ status }) }) as never;
+  const fakeWallet = { sendTransaction: async () => payoutHash } as never;
+
+  const run = async (status: 'success' | 'reverted') => {
+    const calls: Array<Record<string, unknown>> = [];
+    const payoutAction = async (body: Record<string, unknown>) => {
+      calls.push(body);
+      return body.action === 'prepare'
+        ? { status: 'PREPARED', transaction: preparedTransaction() }
+        : { status: 'CLOSED' };
+    };
+    const result = await runAuthorPayout({
+      client: fakeClient(status),
+      wallet: fakeWallet,
+      sender: owner,
+      ipAccount,
+      claimTxHash,
+      claims,
+      payoutAction,
+    });
+    return { calls, result };
+  };
+
+  it('resolves a reverted payout with its hash before reporting the revert', async () => {
+    const { calls, result } = await run('reverted');
+    assert.equal(result.reverted, true);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], { action: 'resolve', ipId: ipAccount, claimTxHash, txHash: payoutHash });
+  });
+
+  it('resolves a successful payout and reports it as settled', async () => {
+    const { calls, result } = await run('success');
+    assert.equal(result.reverted, false);
+    assert.equal(result.hash, payoutHash);
+    assert.deepEqual(calls[1], { action: 'resolve', ipId: ipAccount, claimTxHash, txHash: payoutHash });
   });
 });
