@@ -37,6 +37,8 @@ export const EVM2_ACTIONS = [
   'share.check',
   'share.collectPlan',
   'share.voidSignature',
+  'payout.prepare',
+  'payout.resolve',
 ] as const;
 
 export type Evm2Action = (typeof EVM2_ACTIONS)[number];

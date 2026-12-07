@@ -56,6 +56,7 @@ describe('EVM2 client bytes', () => {
     assert.deepEqual(EVM2_ACTIONS.slice(21), [
       'share.preview', 'share.start', 'share.prepare', 'share.recheck', 'share.record', 'share.reconcile',
       'share.confirm', 'share.cancel', 'share.check', 'share.collectPlan', 'share.voidSignature',
+      'payout.prepare', 'payout.resolve',
     ]);
   });
 

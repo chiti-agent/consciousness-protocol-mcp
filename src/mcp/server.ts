@@ -205,18 +205,21 @@ export const buildServer = ({ mode }: { mode: ServerMode }): McpServer => {
 
   server.tool(
     'get_revenue_all',
-    'Get a read-only revenue summary across the configured address IP assets.',
-    {},
-    async () => {
+    'Get a wallet’s share, claimable, waiting and received-through-Volem amounts across every Volem work with a vault, per currency. Read-only.',
+    { wallet: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional() },
+    async (params) => {
       if (!config) return notConfigured();
       const { royaltyTool } = await import('../tools/royalty.js');
-      return result(await royaltyTool.getRevenueAll(config));
+      return result(await royaltyTool.getRevenueAll(config, params));
     },
   );
   server.tool(
     'get_revenue',
-    'Get read-only revenue details for one IP asset.',
-    { ip_id: z.string().regex(/^0x[a-fA-F0-9]{40}$/) },
+    'Get a wallet’s share, claimable, waiting and received-through-Volem amounts for one Volem work, per currency. Read-only.',
+    {
+      ip_id: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+      wallet: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
+    },
     async (params) => {
       if (!config) return notConfigured();
       const { royaltyTool } = await import('../tools/royalty.js');
@@ -240,7 +243,7 @@ export const buildServer = ({ mode }: { mode: ServerMode }): McpServer => {
     );
     server.tool(
       'claim_revenue',
-      'Claim unclaimed revenue and transfer it to the local wallet.',
+      'Claim the wallet’s share of the work income; for the wallet’s own works it claims into the IP account and moves the amounts to the wallet in a second signature.',
       { ip_id: z.string().optional() },
       async (params) => {
         if (!config) return notConfigured();

@@ -143,38 +143,56 @@ type PinnedRoyaltyReader = {
 type ChainCall = { target: Address; data: Hex };
 type CallResult = { success: boolean; returnData: Hex };
 
-const callChunk = async (reader: PinnedRoyaltyReader, calls: readonly ChainCall[]): Promise<readonly CallResult[]> => {
-  try {
+/** A soft Multicall3 round: calls go in chunks of 32, four chunks in flight. */
+export type PinnedCallReader = {
+  client: {
+    call(params: { to: Address; account: Address; blockNumber: bigint; data: Hex }): Promise<{ data?: Hex }>;
+  };
+  account: Address;
+  blockNumber: bigint;
+};
+
+export const readPinnedCalls = async (
+  reader: PinnedCallReader,
+  calls: readonly ChainCall[],
+): Promise<CallResult[]> => {
+  const callChunk = async (chunk: readonly ChainCall[]): Promise<readonly CallResult[]> => {
     const { data } = await reader.client.call({
       to: MULTICALL3_ADDRESS,
-      account: reader.product,
+      account: reader.account,
       blockNumber: reader.blockNumber,
       data: encodeFunctionData({
         abi: royaltyAggregateAbi,
         functionName: 'aggregate3',
-        args: [calls.map(({ target, data: callData }) => ({ target, allowFailure: true, callData }))],
+        args: [chunk.map(({ target, data: callData }) => ({ target, allowFailure: true, callData }))],
       }),
     });
-    if (!data) throw chainUnavailable();
+    if (!data) throw new Error('The multicall returned no data.');
     const results = decodeFunctionResult({ abi: royaltyAggregateAbi, functionName: 'aggregate3', data });
-    if (results.length !== calls.length) throw chainUnavailable();
+    if (results.length !== chunk.length) throw new Error('The multicall returned a shorter result list.');
     return results;
-  } catch (cause) {
-    throw chainUnavailable(cause);
-  }
-};
-
-const callRoyalty = async (reader: PinnedRoyaltyReader, calls: readonly ChainCall[]): Promise<CallResult[]> => {
+  };
   const results: CallResult[] = [];
   for (let offset = 0; offset < calls.length; offset += CALLS_PER_WAVE) {
     const wave = calls.slice(offset, offset + CALLS_PER_WAVE);
     const chunks: Promise<readonly CallResult[]>[] = [];
     for (let index = 0; index < wave.length; index += CALLS_PER_CHUNK) {
-      chunks.push(callChunk(reader, wave.slice(index, index + CALLS_PER_CHUNK)));
+      chunks.push(callChunk(wave.slice(index, index + CALLS_PER_CHUNK)));
     }
     for (const chunk of await Promise.all(chunks)) results.push(...chunk);
   }
   return results;
+};
+
+const callRoyalty = async (reader: PinnedRoyaltyReader, calls: readonly ChainCall[]): Promise<CallResult[]> => {
+  try {
+    return await readPinnedCalls(
+      { client: reader.client, account: reader.product, blockNumber: reader.blockNumber },
+      calls,
+    );
+  } catch (cause) {
+    throw chainUnavailable(cause);
+  }
 };
 
 const strict = (result: CallResult): Hex => {
