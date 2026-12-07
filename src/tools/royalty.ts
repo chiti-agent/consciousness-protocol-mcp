@@ -50,6 +50,7 @@ const VAULT_ABI = parseAbi([
   'function balanceOf(address account) view returns (uint256)',
   'function totalSupply() view returns (uint256)',
   'function tokens() view returns (address[])',
+  'function claimableRevenue(address account, address token) view returns (uint256)',
 ]);
 const OWNER_ABI = parseAbi(['function owner() view returns (address)']);
 const REVENUE_TOKEN_CLAIMED = parseAbi([
@@ -129,15 +130,35 @@ const planClaim = async (client: PublicClient, ipId: Address, claimer: Address) 
     client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'balanceOf', args: [claimer] }),
     client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'tokens' }),
   ]);
-  const inventory = await readRoyaltyPushInventory({ client, product: ipId, blockNumber });
-  const waiting = await probeWaitingRoyaltyEdges({ client, product: ipId, blockNumber }, inventory.pending);
+  // Waiting edges add to the claim; their discovery failure must not hide the
+  // funds the vault already holds for this claimer.
+  let waiting: Awaited<ReturnType<typeof probeWaitingRoyaltyEdges>> = [];
+  try {
+    const inventory = await readRoyaltyPushInventory({ client, product: ipId, blockNumber });
+    waiting = await probeWaitingRoyaltyEdges({ client, product: ipId, blockNumber }, inventory.pending);
+  } catch {
+    waiting = [];
+  }
   const pushes = rankHolderRoyaltyPushes(ipId, waiting, { balance: share, totalSupply: supply });
   const currencies = [...new Set([...tokens, ...waiting.map(({ edge }) => edge.token)])] as Address[];
+  // Accrued claimable revenue belongs to the claimer even after the share is
+  // gone (a former holder), so a zero balance alone is not "nothing to claim".
+  const claimable = await Promise.all(
+    currencies.map((token) =>
+      client.readContract({
+        address: vault,
+        abi: VAULT_ABI,
+        functionName: 'claimableRevenue',
+        args: [claimer, token],
+      }),
+    ),
+  );
+  const active = share > BigInt(0) || claimable.some((amount) => amount > BigInt(0));
   const plan = await prepareVaultClaim(
     { client, blockNumber },
     { claimer, vault, currencies, pushes },
   );
-  return plan ? { plan, vault, share } : null;
+  return plan ? { plan, vault, share, active } : null;
 };
 
 const sendAndWait = async (
@@ -274,7 +295,17 @@ export const royaltyTool = {
       const receiver = params.receiver_ip_id as Address;
       const amount = parseEther(params.amount);
       const blockNumber = await client.getBlockNumber();
-      const edges = await readPaymentRoyaltyEdges({ client, product: receiver, blockNumber }, WIP_TOKEN);
+      // A failed ancestor discovery must not block the payment itself (Q3),
+      // but the caller must see that the ancestor shares were not pushed.
+      let edges: Awaited<ReturnType<typeof readPaymentRoyaltyEdges>> = [];
+      let pushesSkipped = false;
+      try {
+        edges = await readPaymentRoyaltyEdges({ client, product: receiver, blockNumber }, WIP_TOKEN);
+      } catch (error) {
+        pushesSkipped = true;
+        console.error('Ancestor royalty discovery failed; paying without pushes:', error);
+        edges = [];
+      }
       const plan = await preparePayAndPush(
         { client, blockNumber },
         { payer: account.address, receiver, amount, pushes: rankPaymentRoyaltyPushes(receiver, edges) },
@@ -290,9 +321,23 @@ export const royaltyTool = {
         ip_id: params.receiver_ip_id,
         event_type: 'ROYALTY_PAID',
         tx_hash: txHash,
-        metadata: { paidAmount: amount.toString(), payer: account.address, pushes: plan.pushes.length },
+        metadata: {
+          paidAmount: amount.toString(),
+          payer: account.address,
+          pushes: plan.pushes.length,
+          ...(pushesSkipped && { pushesSkipped: true }),
+        },
       });
-      return { success: true, txHash, amount: params.amount, receiver: params.receiver_ip_id, pushes: plan.pushes.length };
+      return {
+        success: true,
+        txHash,
+        amount: params.amount,
+        receiver: params.receiver_ip_id,
+        pushes: plan.pushes.length,
+        ...(pushesSkipped && {
+          warning: 'Ancestor royalty discovery failed; this payment did not push the ancestors’ shares.',
+        }),
+      };
     } catch (err: any) {
       return { success: false, error: err.message || String(err) };
     }
@@ -326,6 +371,7 @@ export const royaltyTool = {
 
       const claimed: Array<{ ipId: string; claimer: string; txHash: string; role: 'holder' | 'author' }> = [];
       const errors: Array<{ ipId: string; error: string }> = [];
+      const notes: Array<{ ipId: string; role: 'author'; outcome: 'no-credits' }> = [];
 
       for (const parsed of candidates.values()) {
         const ipId = parsed;
@@ -336,7 +382,7 @@ export const royaltyTool = {
           );
 
           const holderPlan = await planClaim(client, parsed, account.address);
-          if (holderPlan && holderPlan.share > BigInt(0)) {
+          if (holderPlan && holderPlan.active) {
             const { hash } = await sendAndWait(client, wallet, {
               to: MULTICALL3_ADDRESS,
               data: holderPlan.plan.calldata,
@@ -348,7 +394,7 @@ export const royaltyTool = {
 
           if (isOwner) {
             const authorPlan = await planClaim(client, parsed, parsed);
-            if (authorPlan && authorPlan.share > BigInt(0)) {
+            if (authorPlan && authorPlan.active) {
               const { hash: claimTxHash, receipt } = await sendAndWait(client, wallet, {
                 to: MULTICALL3_ADDRESS,
                 data: authorPlan.plan.calldata,
@@ -357,6 +403,9 @@ export const royaltyTool = {
               await postVolemEvent(config, { ip_id: ipId, event_type: 'ROYALTY_CLAIMED', tx_hash: claimTxHash });
               claimed.push({ ipId, claimer: ipId, txHash: claimTxHash, role: 'author' });
               const claims = claimsFromReceipt(receipt, authorPlan.vault, parsed);
+              if (claims.length === 0) {
+                notes.push({ ipId, role: 'author', outcome: 'no-credits' });
+              }
               if (claims.length > 0) {
                 const prepared = await payoutAction(config, { action: 'prepare', ipId, claimTxHash });
                 if (prepared.status !== 'PREPARED') {
@@ -384,6 +433,7 @@ export const royaltyTool = {
         claimed,
         total_works_checked: candidates.size,
         ...(errors.length > 0 && { errors }),
+        ...(notes.length > 0 && { notes }),
       };
     } catch (err: any) {
       return { success: false, error: err.message || String(err) };
