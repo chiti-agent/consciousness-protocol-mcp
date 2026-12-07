@@ -72,6 +72,17 @@ export type RoyaltyEdge = { descendant: Address; policy: Address; token: Address
 export const royaltyEdgeKey = ({ descendant, policy, token }: RoyaltyEdge): string =>
   [descendant, policy, token].map((address) => address.toLowerCase()).join(':');
 
+/** A payment edge points from the receiver to one of its ancestors; the policy is the receiver's. */
+export type AncestorRoyaltyEdge = {
+  descendant: Address;
+  ancestor: Address;
+  policy: Address;
+  token: Address;
+};
+
+export const ancestorRoyaltyEdgeKey = ({ descendant, ancestor, policy, token }: AncestorRoyaltyEdge): string =>
+  [descendant, ancestor, policy, token].map((address) => address.toLowerCase()).join(':');
+
 export const encodeRoyaltyPush = (product: Address, edge: RoyaltyEdge) => ({
   target: edge.policy,
   data: encodeFunctionData({
@@ -81,7 +92,7 @@ export const encodeRoyaltyPush = (product: Address, edge: RoyaltyEdge) => ({
   }),
 });
 
-export const MAX_ROYALTY_DESCENDANTS = 1_000;
+export const MAX_ROYALTY_TREE_WORKS = 1_000;
 const CALLS_PER_CHUNK = 32;
 const CHUNKS_IN_FLIGHT = 4;
 const CALLS_PER_WAVE = CALLS_PER_CHUNK * CHUNKS_IN_FLIGHT;
@@ -108,8 +119,13 @@ const chainUnavailable = (cause?: unknown) =>
     cause,
   });
 
-const treeTooLarge = () =>
-  new RoyaltyPushError('SHARE_TREE_TOO_LARGE', 'The product has more than 1,000 derivative works.');
+const treeTooLarge = (direction: 'descendants' | 'ancestors') =>
+  new RoyaltyPushError(
+    'SHARE_TREE_TOO_LARGE',
+    direction === 'descendants'
+      ? 'The product has more than 1,000 derivative works.'
+      : 'The work has more than 1,000 ancestor works.',
+  );
 
 const unknownPolicy = () =>
   new RoyaltyPushError(
@@ -191,10 +207,17 @@ function* registryIndexWaves(
   if (wave.length > 0) yield wave;
 }
 
-const walkDescendants = async (reader: PinnedRoyaltyReader): Promise<Address[]> => {
-  const product = getAddress(reader.product);
-  const visited = new Set<Address>([product]);
-  let level = [product];
+type RoyaltyTreeDirection = 'descendants' | 'ancestors';
+
+const walkRoyaltyTree = async (
+  reader: PinnedRoyaltyReader,
+  direction: RoyaltyTreeDirection,
+): Promise<Address[]> => {
+  const root = getAddress(reader.product);
+  const visited = new Set<Address>([root]);
+  let level = [root];
+  const countFn = direction === 'descendants' ? 'getDerivativeIpCount' : 'getParentIpCount';
+  const nodeFn = direction === 'descendants' ? 'getDerivativeIp' : 'getParentIp';
   while (level.length > 0) {
     const counts = await callRoyalty(
       reader,
@@ -202,7 +225,7 @@ const walkDescendants = async (reader: PinnedRoyaltyReader): Promise<Address[]> 
         target: licenseRegistryAddress,
         data: encodeFunctionData({
           abi: royaltyDerivativeRegistryAbi,
-          functionName: 'getDerivativeIpCount',
+          functionName: countFn,
           args: [parent],
         }),
       })),
@@ -210,33 +233,41 @@ const walkDescendants = async (reader: PinnedRoyaltyReader): Promise<Address[]> 
     const groups = counts.map((result, parentIndex) => {
       const count = decodeFunctionResult({
         abi: royaltyDerivativeRegistryAbi,
-        functionName: 'getDerivativeIpCount',
+        functionName: countFn,
         data: strict(result),
       });
-      if (count > BigInt(MAX_ROYALTY_DESCENDANTS)) throw treeTooLarge();
+      if (count > BigInt(MAX_ROYALTY_TREE_WORKS)) throw treeTooLarge(direction);
       return { ipId: level[parentIndex], count: Number(count) };
     });
     const next: Address[] = [];
-    for (const wave of registryIndexWaves(groups, 'getDerivativeIp')) {
+    for (const wave of registryIndexWaves(groups, nodeFn)) {
       for (const result of await callRoyalty(reader, wave)) {
-        const child = getAddress(
+        const node = getAddress(
           decodeFunctionResult({
             abi: royaltyDerivativeRegistryAbi,
-            functionName: 'getDerivativeIp',
+            functionName: nodeFn,
             data: strict(result),
           }),
         );
-        if (child === zeroAddress) throw chainUnavailable();
-        if (visited.has(child)) continue;
-        visited.add(child);
-        if (visited.size > MAX_ROYALTY_DESCENDANTS + 1) throw treeTooLarge();
-        next.push(child);
+        if (node === zeroAddress) throw chainUnavailable();
+        if (visited.has(node)) continue;
+        visited.add(node);
+        if (visited.size > MAX_ROYALTY_TREE_WORKS + 1) throw treeTooLarge(direction);
+        next.push(node);
       }
     }
     level = next;
   }
   return [...visited].slice(1);
 };
+
+/** Every derivative of the reader's product, breadth-first. `reader.product` is the root. */
+export const walkRoyaltyDescendants = (reader: PinnedRoyaltyReader): Promise<Address[]> =>
+  walkRoyaltyTree(reader, 'descendants');
+
+/** Every ancestor of the reader's product, nearest first. `reader.product` is the root. */
+export const walkRoyaltyAncestors = (reader: PinnedRoyaltyReader): Promise<Address[]> =>
+  walkRoyaltyTree(reader, 'ancestors');
 
 const checkDerivativeTemplates = async (
   reader: PinnedRoyaltyReader,
@@ -260,7 +291,7 @@ const checkDerivativeTemplates = async (
       functionName: 'getParentIpCount',
       data: result.returnData,
     });
-    if (count === BigInt(0) || count > BigInt(MAX_ROYALTY_DESCENDANTS)) throw unknownPolicy();
+    if (count === BigInt(0) || count > BigInt(MAX_ROYALTY_TREE_WORKS)) throw unknownPolicy();
     return { ipId: descendants[childIndex], count: Number(count) };
   });
   for (const wave of registryIndexWaves(groups, 'getParentIp')) {
@@ -388,19 +419,103 @@ const readCandidates = async (reader: PinnedRoyaltyReader, descendants: readonly
   return { currencies, eligible: candidates };
 };
 
-export const probePendingRoyaltyEdges = async (
+export type WaitingRoyaltyEdge = { edge: RoyaltyEdge; amount: bigint };
+
+/**
+ * Simulates each push once and decodes what `transferToVault` would move.
+ * A zero-claimable revert means the edge holds nothing; any other revert is a
+ * chain read the caller cannot trust. A successful call with a zero return is
+ * kept here and filtered by the caller that computes a holder's part.
+ */
+export const probeWaitingRoyaltyEdges = async (
   reader: PinnedRoyaltyReader,
   edges: readonly RoyaltyEdge[],
-): Promise<RoyaltyEdge[]> => {
+): Promise<WaitingRoyaltyEdge[]> => {
   const outcomes = await callRoyalty(
     reader,
     edges.map((edge) => encodeRoyaltyPush(reader.product, edge)),
   );
-  return edges.filter(({ policy }, index) => {
-    const outcome = outcomes[index];
-    if (outcome.success) return true;
-    if (isZeroClaimableRoyalty(policy, outcome.returnData)) return false;
-    throw chainUnavailable();
+  const waiting: WaitingRoyaltyEdge[] = [];
+  outcomes.forEach((outcome, index) => {
+    if (!outcome.success) {
+      if (isZeroClaimableRoyalty(edges[index].policy, outcome.returnData)) return;
+      throw chainUnavailable();
+    }
+    let amount: bigint;
+    try {
+      amount = decodeFunctionResult({
+        abi: royaltyPushPolicyAbi,
+        functionName: 'transferToVault',
+        data: outcome.returnData,
+      });
+    } catch (cause) {
+      throw chainUnavailable(cause);
+    }
+    waiting.push({ edge: edges[index], amount });
+  });
+  return waiting;
+};
+
+export const probePendingRoyaltyEdges = async (
+  reader: PinnedRoyaltyReader,
+  edges: readonly RoyaltyEdge[],
+): Promise<RoyaltyEdge[]> =>
+  (await probeWaitingRoyaltyEdges(reader, edges)).map(({ edge }) => edge);
+
+/**
+ * The receiver's payment edges: every ancestor whose royalty in one of the
+ * receiver's policies is above zero, nearest first. A policy that does not
+ * answer for an ancestor contributes no edge, so an unknown or unreadable pair
+ * never blocks the payment itself.
+ */
+export const readPaymentRoyaltyEdges = async (
+  reader: PinnedRoyaltyReader,
+  token: Address,
+): Promise<AncestorRoyaltyEdge[]> => {
+  const receiver = getAddress(reader.product);
+  const ancestors = await walkRoyaltyAncestors(reader);
+  if (ancestors.length === 0) return [];
+  const [policyResult] = await callRoyalty(reader, [
+    {
+      target: royaltyModuleContractAddress,
+      data: encodeFunctionData({
+        abi: shareRoyaltyModuleAbi,
+        functionName: 'accumulatedRoyaltyPolicies',
+        args: [receiver],
+      }),
+    },
+  ]);
+  const policies = [
+    ...new Set(
+      decodeFunctionResult({
+        abi: shareRoyaltyModuleAbi,
+        functionName: 'accumulatedRoyaltyPolicies',
+        data: strict(policyResult),
+      }).map((policy) => getAddress(policy)),
+    ),
+  ].filter(isShareRoyaltyPolicy);
+  if (policies.length === 0) return [];
+  const pairs = ancestors.flatMap((ancestor) => policies.map((policy) => ({ ancestor, policy })));
+  const royalties = await callRoyalty(
+    reader,
+    pairs.map(({ ancestor, policy }) => ({
+      target: policy,
+      data: encodeFunctionData({
+        abi: royaltyPushPolicyAbi,
+        functionName: 'getPolicyRoyalty',
+        args: [receiver, ancestor],
+      }),
+    })),
+  );
+  return pairs.flatMap(({ ancestor, policy }, index) => {
+    const outcome = royalties[index];
+    if (!outcome.success) return [];
+    const share = decodeFunctionResult({
+      abi: royaltyPushPolicyAbi,
+      functionName: 'getPolicyRoyalty',
+      data: outcome.returnData,
+    });
+    return share > 0 ? [{ descendant: receiver, ancestor, policy, token }] : [];
   });
 };
 
@@ -414,7 +529,7 @@ export type RoyaltyPushInventory = {
 
 export const readRoyaltyPushInventory = async (reader: PinnedRoyaltyReader): Promise<RoyaltyPushInventory> => {
   try {
-    const descendants = await walkDescendants(reader);
+    const descendants = await walkRoyaltyDescendants(reader);
     const { currencies, eligible } = await readCandidates(reader, descendants);
     const pending = await probePendingRoyaltyEdges(reader, eligible);
     return { blockNumber: reader.blockNumber, descendants, currencies, eligible, pending };
